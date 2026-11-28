@@ -33,16 +33,22 @@ static bool SRAHookedNWPathUsesInterfaceType(void *path, uint32_t type) {
 }
 
 void SRAInstallCellularClient(void) {
-    // Only SideStore calls this entry point. It loads Network.framework and
-    // calls nw_path_uses_interface_type through NWPath. The kernel route,
-    // sockets, pairing and cellular-data settings are left untouched.
-    void *symbol = dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
-    if (!symbol) {
-        os_log_error(SRALog(), "nw_path_uses_interface_type symbol missing; path classification left unchanged");
-        return;
-    }
-    MSHookFunction(symbol, (void *)SRAHookedNWPathUsesInterfaceType,
-                   (void **)&SRAOriginalNWPathUsesInterfaceType);
-    os_log(SRALog(), "SideStore Network.framework C path-classification hook installed; cellular shortcuts disabled build=%{public}s",
-           APELIN_BUILD_ID);
+    if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleExecutable"] isEqualToString:@"SideStore"]) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        // Retain the system framework for the lifetime of this process.
+        void *symbol = dlsym(RTLD_DEFAULT, "nw_path_uses_interface_type");
+        if (!symbol) {
+            void *framework = dlopen("/System/Library/Frameworks/Network.framework/Network", RTLD_LAZY | RTLD_LOCAL);
+            if (framework) symbol = dlsym(framework, "nw_path_uses_interface_type");
+        }
+        if (!symbol) {
+            os_log_error(SRALog(), "nw_path_uses_interface_type symbol missing; path classification left unchanged");
+            return;
+        }
+        MSHookFunction(symbol, (void *)SRAHookedNWPathUsesInterfaceType,
+                       (void **)&SRAOriginalNWPathUsesInterfaceType);
+        os_log(SRALog(), "SideStore-only Wi-Fi classification hook installed before app launch; actual path unchanged build=%{public}s",
+               APELIN_BUILD_ID);
+    });
 }

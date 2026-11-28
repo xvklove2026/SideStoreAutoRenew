@@ -12,6 +12,10 @@
 
 ## 当前状态
 
+0.3.3 测试版：将仅 SideStore 生效的虚拟 Wi-Fi 分类 hook 提前到插件构造阶段，先于本插件的连接配置初始化；增加进程校验、单次安装保护以及 Network.framework 尚未加载时的加载回退。分类规则仍为纯蜂窝路径向该进程报告 Wi-Fi=true、cellular=false；真实 Wi-Fi 保留原值。现有本机连接配置和中继沿用 0.3.2，本次不修复其蜂窝 lockdown 握手问题。构建和设备测试结果以对应 Actions 和实测为准。
+
+测试方法：安装对应 bootstrap 的 0.3.3 包，重新启动 SpringBoard，完全退出 SideStore；关闭 Wi-Fi、保留蜂窝后冷启动 SideStore，查看 Health Check 的 Wi-Fi 项及启动错误；再开启 Wi-Fi、重开 App 做对照。网络分类、设备连接和实际签名有效期需分别核对。以下旧版本段落保留为历史记录。
+
 0.2.3 工作区已改为仅在 SideStore 内 hook Network.framework 的 nw_path_uses_interface_type C 接口；蜂窝路径仅对刷新策略报告为 Wi-Fi，不开关蜂窝数据或调用快捷指令。保留真实路由、在线准备、Minimuxer 端点检查、配对校验和签名有效期核对。
 
 当前网络策略只在 SideStore 内将纯蜂窝路径用于刷新策略的 Wi-Fi 查询返回为真；不修改蜂窝数据开关，也不调用快捷指令。

@@ -233,6 +233,8 @@ static void SRATick(void) {
 __attribute__((constructor)) static void SRAInitialize(void) {
     SRABackground = UIBackgroundTaskInvalid;
     if (SRAIsSideStoreProcess()) {
+        // Classify paths before launch-time connection configuration is read.
+        SRAInstallCellularClient();
         SRAInstallDirectConnection();
     }
     os_log(SRALog(), "ApelinLoaded %{public}s", APELIN_BUILD_ID);
@@ -270,7 +272,6 @@ __attribute__((constructor)) static void SRAInitialize(void) {
             [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationSignificantTimeChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) { SRATick(); }];
             SRATick();
         } else if (SRAIsSideStoreProcess()) {
-            SRAInstallCellularClient();
             notify_register_check(SRA_STATUS, &SRAStatusToken);
             // Observe the same signal with a separate token: keep the state token.
             static int listenerToken;
