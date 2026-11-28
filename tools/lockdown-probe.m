@@ -4,6 +4,8 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <net/route.h>
+#include <net/if_dl.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -202,8 +204,65 @@ static void probeSelf(NSString *label, const char *host, BOOL bindSource) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
 }
+static void probeRoute(NSString *label, const char *host) {
+    NSMutableDictionary *out = [@{@"case":label, @"operation":@"RTM_GET", @"uid":@(getuid())} mutableCopy];
+    int fd = -1; NSString *stage = @"route-socket"; int error = 0;
+    do {
+        fd = socket(PF_ROUTE, SOCK_RAW, AF_INET); if (fd < 0) break;
+        struct { struct rt_msghdr header; struct sockaddr_in dst; } request = {0};
+        request.header.rtm_msglen = sizeof(request);
+        request.header.rtm_version = RTM_VERSION; request.header.rtm_type = RTM_GET;
+        request.header.rtm_addrs = RTA_DST; request.header.rtm_seq = 1; request.header.rtm_pid = getpid();
+        request.dst.sin_len = sizeof(request.dst); request.dst.sin_family = AF_INET;
+        if (inet_pton(AF_INET, host, &request.dst.sin_addr) != 1) { errno = EINVAL; break; }
+        stage = @"route-query";
+        if (write(fd, &request, sizeof(request)) != sizeof(request)) break;
+        int64_t deadline = nowMS() + 1500; BOOL found = NO;
+        while (!found) {
+            if (waitFD(fd, POLLIN, deadline)) break;
+            // Union ensures header alignment before interpreting kernel messages.
+            union { struct rt_msghdr alignment; char bytes[8192]; } buffer;
+            ssize_t count = read(fd, buffer.bytes, sizeof(buffer.bytes));
+            if (count < (ssize_t)sizeof(struct rt_msghdr)) { if (count >= 0) errno = EPROTO; break; }
+            struct rt_msghdr *h = (void *)buffer.bytes;
+            if (h->rtm_version != RTM_VERSION || h->rtm_pid != getpid() || h->rtm_seq != 1) continue;
+            if (h->rtm_msglen > count || h->rtm_msglen < sizeof(*h)) { errno = EPROTO; break; }
+            if (h->rtm_errno) { errno = h->rtm_errno; break; }
+            out[@"flags"] = @((unsigned int)h->rtm_flags); out[@"index"] = @(h->rtm_index);
+            out[@"hostRoute"] = @((h->rtm_flags & RTF_HOST) != 0);
+            out[@"gatewayRoute"] = @((h->rtm_flags & RTF_GATEWAY) != 0);
+            out[@"reject"] = @((h->rtm_flags & RTF_REJECT) != 0);
+            out[@"blackhole"] = @((h->rtm_flags & RTF_BLACKHOLE) != 0);
+            char name[IF_NAMESIZE];
+            if (if_indextoname(h->rtm_index, name)) out[@"interface"] = [NSString stringWithUTF8String:name];
+            stage = @"complete"; found = YES;
+        }
+    } while (0);
+    if (![stage isEqual:@"complete"]) error = errno;
+    out[@"stage"] = stage; out[@"errno"] = @(error);
+    if (fd >= 0) close(fd);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
+    puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc > 1 && !strcmp(argv[1], "--routes")) {
+            probeRoute(@"loopback-route", "127.0.0.1");
+            struct ifaddrs *items = NULL;
+            if (getifaddrs(&items)) return 1;
+            for (struct ifaddrs *p = items; p; p = p->ifa_next) {
+                if (!p->ifa_addr || !p->ifa_name || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
+                char ip[INET_ADDRSTRLEN];
+                if (!inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, ip, sizeof(ip))) continue;
+                NSString *name = [NSString stringWithUTF8String:p->ifa_name];
+                NSDictionary *meta = @{@"case":@"interface", @"interface":name, @"flags":@(p->ifa_flags),
+                    @"pointToPoint":@((p->ifa_flags & IFF_POINTOPOINT) != 0), @"loopback":@((p->ifa_flags & IFF_LOOPBACK) != 0)};
+                NSData *data = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingSortedKeys error:NULL];
+                puts([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
+                probeRoute([name stringByAppendingString:@"-route"], ip);
+            }
+            freeifaddrs(items); return 0;
+        }
         if (argc > 1 && !strcmp(argv[1], "--self-test")) {
             probeSelf(@"self-loopback", "127.0.0.1", NO);
             struct ifaddrs *items = NULL;
