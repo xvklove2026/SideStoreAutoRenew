@@ -4,8 +4,26 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#if __has_include(<net/route.h>)
 #include <net/route.h>
-#include <net/if_dl.h>
+#else
+// Darwin XNU 8792 route message ABI; iPhoneOS SDKs may omit net/route.h.
+struct rt_metrics { uint32_t values[14]; };
+struct rt_msghdr {
+    uint16_t rtm_msglen; uint8_t rtm_version, rtm_type; uint16_t rtm_index;
+    int rtm_flags, rtm_addrs; pid_t rtm_pid;
+    int rtm_seq, rtm_errno, rtm_use; uint32_t rtm_inits;
+    struct rt_metrics rtm_rmx;
+};
+#define RTM_VERSION 5
+#define RTM_GET 4
+#define RTA_DST 1
+#define RTF_GATEWAY 0x2
+#define RTF_HOST 0x4
+#define RTF_REJECT 0x8
+#define RTF_BLACKHOLE 0x1000
+_Static_assert(sizeof(struct rt_msghdr) == 92, "Darwin route message ABI");
+#endif
 #include <fcntl.h>
 #include <poll.h>
 #include <unistd.h>
@@ -216,7 +234,8 @@ static void probeRoute(NSString *label, const char *host) {
         request.dst.sin_len = sizeof(request.dst); request.dst.sin_family = AF_INET;
         if (inet_pton(AF_INET, host, &request.dst.sin_addr) != 1) { errno = EINVAL; break; }
         stage = @"route-query";
-        if (write(fd, &request, sizeof(request)) != sizeof(request)) break;
+        ssize_t written = write(fd, &request, sizeof(request));
+        if (written != (ssize_t)sizeof(request)) { if (written >= 0) errno = EIO; break; }
         int64_t deadline = nowMS() + 1500; BOOL found = NO;
         while (!found) {
             if (waitFD(fd, POLLIN, deadline)) break;
