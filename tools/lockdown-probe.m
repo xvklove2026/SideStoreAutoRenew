@@ -51,7 +51,7 @@ static NSString *endpoint(int fd, BOOL peer) {
     if (!inet_ntop(AF_INET, &v->sin_addr, text, sizeof(text))) return @"unavailable";
     return [NSString stringWithFormat:@"%s:%u", text, ntohs(v->sin_port)];
 }
-static void probe(NSString *label, const char *destination, const char *source, BOOL unixSocket) {
+static void probeScoped(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface) {
     NSMutableDictionary *result = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
     int fd = -1; NSString *stage = @"socket"; int error = 0;
     do {
@@ -62,6 +62,12 @@ static void probe(NSString *label, const char *destination, const char *source, 
         if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) break;
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK)) break;
+        if (loopbackInterface) {
+            stage = @"bound-interface";
+            unsigned int index = if_nametoindex("lo0");
+            if (!index) { errno = ENXIO; break; }
+            if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
+        }
         if (source) {
             stage = @"bind";
             struct sockaddr_in local = { .sin_len = sizeof(local), .sin_family = AF_INET };
@@ -113,6 +119,9 @@ static void probe(NSString *label, const char *destination, const char *source, 
     NSData *json = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:NULL];
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
 }
+static void probe(NSString *label, const char *destination, const char *source, BOOL unixSocket) {
+    probeScoped(label, destination, source, unixSocket, NO);
+}
 int main(void) {
     @autoreleasepool {
         probe(@"loopback-default", "127.0.0.1", NULL, NO);
@@ -130,6 +139,8 @@ int main(void) {
             probe([name stringByAppendingString:@"-direct"], ip, NULL, NO);
             probe([name stringByAppendingString:@"-bound-loopback"], "127.0.0.1", ip, NO);
             probe([name stringByAppendingString:@"-bound-alias"], "127.0.0.2", ip, NO);
+            probeScoped([name stringByAppendingString:@"-lo0-bound-loopback"], "127.0.0.1", ip, NO, YES);
+            probeScoped([name stringByAppendingString:@"-lo0-direct"], ip, NULL, NO, YES);
         }
         freeifaddrs(interfaces);
     }
