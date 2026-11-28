@@ -165,7 +165,54 @@ static void probeScoped(NSString *label, const char *destination, const char *so
 static void probe(NSString *label, const char *destination, const char *source, BOOL unixSocket) {
     probeScoped(label, destination, source, unixSocket, NO);
 }
-// Own listener control: no lockdown protocol or system configuration changes.
+static void probeBoundSelf(NSString *label, const char *address, BOOL bindInterface) {
+    NSMutableDictionary *out = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
+    int listener = -1, client = -1, accepted = -1; NSString *stage = @"listen-socket"; int error = 0;
+    do {
+        listener = socket(AF_INET, SOCK_STREAM, 0); if (listener < 0) break;
+        int one = 1;
+        if (setsockopt(listener, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) break;
+        struct sockaddr_in local = { .sin_len = sizeof(local), .sin_family = AF_INET };
+        if (inet_pton(AF_INET, address, &local.sin_addr) != 1) { errno = EINVAL; break; }
+        stage = @"listener-bind";
+        if (bind(listener, (struct sockaddr *)&local, sizeof(local)) || listen(listener, 1)) break;
+        socklen_t length = sizeof(local);
+        if (getsockname(listener, (struct sockaddr *)&local, &length)) break;
+        out[@"port"] = @(ntohs(local.sin_port));
+        client = socket(AF_INET, SOCK_STREAM, 0); if (client < 0) break;
+        if (setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) break;
+        if (bindInterface) {
+            stage = @"client-bound-interface";
+            unsigned int index = if_nametoindex("pdp_ip0");
+            if (!index || setsockopt(client, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
+        }
+        if (fcntl(client, F_SETFL, O_NONBLOCK)) break;
+        stage = @"connect";
+        int r = connect(client, (struct sockaddr *)&local, sizeof(local));
+        if (r && errno == EINPROGRESS) {
+            if (waitFD(client, POLLOUT, nowMS() + 1500)) break;
+            int e = 0; socklen_t n = sizeof(e);
+            if (getsockopt(client, SOL_SOCKET, SO_ERROR, &e, &n)) break;
+            if (e) { errno = e; break; }
+        } else if (r) break;
+        stage = @"accept";
+        if (waitFD(listener, POLLIN, nowMS() + 1500)) break;
+        accepted = accept(listener, NULL, NULL); if (accepted < 0) break;
+        out[@"local"] = endpoint(client, NO); out[@"acceptedPeer"] = endpoint(accepted, YES);
+        uint8_t sent = 0x53, received = 0; stage = @"client-to-server";
+        if (exactIO(client, &sent, 1, YES) || exactIO(accepted, &received, 1, NO)) break;
+        if (received != sent) { errno = EPROTO; break; }
+        sent = 0x41; received = 0; stage = @"server-to-client";
+        if (exactIO(accepted, &sent, 1, YES) || exactIO(client, &received, 1, NO)) break;
+        if (received != sent) { errno = EPROTO; break; }
+        out[@"bidirectionalOK"] = @YES; stage = @"complete";
+    } while (0);
+    if (![stage isEqual:@"complete"]) error = errno;
+    out[@"stage"] = stage; out[@"errno"] = @(error);
+    if (accepted >= 0) close(accepted); if (client >= 0) close(client); if (listener >= 0) close(listener);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
+    puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
+}
 static void probeSelf(NSString *label, const char *host, BOOL bindSource) {
     NSMutableDictionary *out = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
     int listener = -1, client = -1, accepted = -1;
@@ -279,6 +326,23 @@ int main(int argc, const char *argv[]) {
                 NSData *data = [NSJSONSerialization dataWithJSONObject:meta options:NSJSONWritingSortedKeys error:NULL];
                 puts([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
                 probeRoute([name stringByAppendingString:@"-route"], ip);
+            }
+            freeifaddrs(items); return 0;
+        }
+        if (argc > 1 && !strcmp(argv[1], "--bound-self-test")) {
+            struct ifaddrs *items = NULL;
+            if (getifaddrs(&items)) return 1;
+            NSMutableSet *tested = [NSMutableSet set];
+            for (struct ifaddrs *p = items; p; p = p->ifa_next) {
+                if (!p->ifa_addr || !p->ifa_name || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
+                if (strcmp(p->ifa_name, "en0") && strncmp(p->ifa_name, "pdp_ip", 6)) continue;
+                char ip[INET_ADDRSTRLEN];
+                if (!inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, ip, sizeof(ip))) continue;
+                NSString *key = [NSString stringWithUTF8String:ip];
+                if ([tested containsObject:key]) continue;
+                [tested addObject:key]; NSString *name = [NSString stringWithUTF8String:p->ifa_name];
+                probeBoundSelf([name stringByAppendingString:@"-listener-address"], ip, NO);
+                probeBoundSelf([name stringByAppendingString:@"-listener-address-client-bound-interface"], ip, YES);
             }
             freeifaddrs(items); return 0;
         }
