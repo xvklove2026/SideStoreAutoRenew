@@ -12,7 +12,7 @@
 
 ### 临时 lockdownd 观察包
 
-普通构建仍是 0.3.4，不带系统进程诊断模块。`Sources/SRALockdownDiagnostic.m` 是独立观察模块，`lockdiag.yml` 仅执行双架构编译检查，产物未签名，不用于直接安装或加载。目前尚未提供独立安装包或执行进程注入。该模块仅观察 `getsockopt(IPPROTO_TCP, 0x204)` 的返回码、PID、peer 地址族与是否为精确 loopback；原调用只执行一次，返回值与 errno 保持不变。记录限启动后 120 秒内最多 64 条，不读写 socket 流数据、配对信息或服务状态。后续安装、激活和移除需另行验证；120 秒是停止记录，不是卸载 hook。
+普通构建仍是 0.3.4，不带系统进程诊断模块。`Sources/SRALockdownDiagnostic.m` 是独立观察模块，`lockdiag.yml` 为 roothide/rootless 分别编译双架构、签名并生成独立包 `com.xx.autosidestore.lockdiag` 0.1.0，随后发布到 GitHub 预发布附件。包只含观察 dylib 及精确选择 lockdownd 的过滤器，不自动重启系统服务。设备安装、激活与日志采集尚待验证。该模块仅观察 `getsockopt(IPPROTO_TCP, 0x204)` 的返回码、PID、peer 地址族与是否为精确 loopback；原调用只执行一次，返回值与 errno 保持不变。记录限启动后 120 秒内最多 64 条，不读写 socket 流数据、配对信息或服务状态。后续安装、激活和移除需另行验证；120 秒是停止记录，不是卸载 hook。
 
 ## 当前状态
 
