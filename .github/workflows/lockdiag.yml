@@ -1,0 +1,29 @@
+name: Compile temporary lockdown observer
+on:
+  push:
+    branches: [main]
+    paths: ['Sources/SRALockdownDiagnostic.m', '.github/workflows/lockdiag.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compile both observer slices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p observer-output
+          for arch in arm64 arm64e; do
+            xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -fvisibility=hidden -Wall -Wextra -Werror -Os -dynamiclib "-DAPELIN_BUILD_ID=\"$GITHUB_SHA-$GITHUB_RUN_ID\"" Sources/SRALockdownDiagnostic.m -L Vendor/roothide -lsubstrate -install_name @rpath/SRALockdownDiagnostic.dylib -o "observer-output/observer-$arch.dylib"
+          done
+          lipo -create observer-output/observer-arm64.dylib observer-output/observer-arm64e.dylib -output observer-output/SRALockdownDiagnostic.dylib
+          lipo observer-output/SRALockdownDiagnostic.dylib -verify_arch arm64 arm64e
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: lockdown-observer-compile-only
+          path: observer-output/SRALockdownDiagnostic.dylib
+          retention-days: 3

@@ -10,6 +10,10 @@
 - SideStore 内调用已有 RefreshAllIntent 处理器；调用前检查类和 selector，缺失时记录接口未就绪。
 - 同时只允许一个请求；计划时段在派发前记为已消费，失败不自动重试。
 
+### 临时 lockdownd 观察包
+
+普通构建仍是 0.3.4，不带系统进程诊断模块。`Sources/SRALockdownDiagnostic.m` 是独立观察模块，`lockdiag.yml` 仅执行双架构编译检查，产物未签名，不用于直接安装或加载。目前尚未提供独立安装包或执行进程注入。该模块仅观察 `getsockopt(IPPROTO_TCP, 0x204)` 的返回码、PID、peer 地址族与是否为精确 loopback；原调用只执行一次，返回值与 errno 保持不变。记录限启动后 120 秒内最多 64 条，不读写 socket 流数据、配对信息或服务状态。后续安装、激活和移除需另行验证；120 秒是停止记录，不是卸载 hook。
+
 ## 当前状态
 
 0.3.4 诊断版：仅增加 Wi-Fi 分类 hook 的观测，不增加新的网络伪装接口。SideStore 控制台输出 `[SRA wifi]`：`state=1` 表示符号缺失，`state=2` 表示没有取得原函数 trampoline，`state=3` 表示取得 trampoline（不单独证明实际命中）。`queries` 统计实际进入 hook 的查询，`overrides` 统计返回值被改变的查询；详细日志同时列出 type、rawWiFi、rawCellular、original、returned。启动后第 8、20、45 秒各输出一次摘要，即使查询数为零；日志同时写入 unified log 和 stderr，详细输出限量，不含地址、请求正文或配对数据。保持 SideStore 前台至少 45 秒后导出控制台日志，查找 `[SRA wifi]`。分类、Wi-Fi 回归、Minimuxer 和真实签名续期仍需设备测试。
