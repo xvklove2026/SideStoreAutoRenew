@@ -46,16 +46,21 @@ static NSString *endpoint(int fd, BOOL peer) {
     int r = peer ? getpeername(fd, (struct sockaddr *)&a, &n) : getsockname(fd, (struct sockaddr *)&a, &n);
     if (r) return @"unavailable";
     if (a.ss_family == AF_UNIX) return @"unix";
+    if (a.ss_family == AF_INET6) {
+        struct sockaddr_in6 *v = (void *)&a; char text[INET6_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET6, &v->sin6_addr, text, sizeof(text))) return @"unavailable";
+        return [NSString stringWithFormat:@"[%s%%%u]:%u", text, v->sin6_scope_id, ntohs(v->sin6_port)];
+    }
     if (a.ss_family != AF_INET) return @"other";
     struct sockaddr_in *v = (void *)&a; char text[INET_ADDRSTRLEN];
     if (!inet_ntop(AF_INET, &v->sin_addr, text, sizeof(text))) return @"unavailable";
     return [NSString stringWithFormat:@"%s:%u", text, ntohs(v->sin_port)];
 }
-static void probeScoped(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface) {
+static void probeAddress(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface, int family, unsigned int scope) {
     NSMutableDictionary *result = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
     int fd = -1; NSString *stage = @"socket"; int error = 0;
     do {
-        fd = socket(unixSocket ? AF_UNIX : AF_INET, SOCK_STREAM, 0);
+        fd = socket(unixSocket ? AF_UNIX : family, SOCK_STREAM, 0);
         if (fd < 0) break;
         int one = 1;
         stage = @"socket-options";
@@ -66,13 +71,22 @@ static void probeScoped(NSString *label, const char *destination, const char *so
             stage = @"bound-interface";
             unsigned int index = if_nametoindex("lo0");
             if (!index) { errno = ENXIO; break; }
-            if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
+            int level = family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP;
+            int option = family == AF_INET6 ? IPV6_BOUND_IF : IP_BOUND_IF;
+            if (setsockopt(fd, level, option, &index, sizeof(index))) break;
         }
         if (source) {
             stage = @"bind";
-            struct sockaddr_in local = { .sin_len = sizeof(local), .sin_family = AF_INET };
-            if (inet_pton(AF_INET, source, &local.sin_addr) != 1) { errno = EINVAL; break; }
-            if (bind(fd, (struct sockaddr *)&local, sizeof(local))) break;
+            if (family == AF_INET6) {
+                struct sockaddr_in6 local = { .sin6_len = sizeof(local), .sin6_family = AF_INET6 };
+                if (inet_pton(AF_INET6, source, &local.sin6_addr) != 1) { errno = EINVAL; break; }
+                if (IN6_IS_ADDR_LINKLOCAL(&local.sin6_addr)) local.sin6_scope_id = scope;
+                if (bind(fd, (struct sockaddr *)&local, sizeof(local))) break;
+            } else {
+                struct sockaddr_in local = { .sin_len = sizeof(local), .sin_family = AF_INET };
+                if (inet_pton(AF_INET, source, &local.sin_addr) != 1) { errno = EINVAL; break; }
+                if (bind(fd, (struct sockaddr *)&local, sizeof(local))) break;
+            }
         }
         struct sockaddr_storage target = {0}; socklen_t length;
         if (unixSocket) {
@@ -80,6 +94,12 @@ static void probeScoped(NSString *label, const char *destination, const char *so
             if (strlcpy(u->sun_path, destination, sizeof(u->sun_path)) >= sizeof(u->sun_path)) { errno = ENAMETOOLONG; break; }
             u->sun_len = (uint8_t)(offsetof(struct sockaddr_un, sun_path) + strlen(u->sun_path) + 1);
             length = u->sun_len;
+        } else if (family == AF_INET6) {
+            struct sockaddr_in6 *v = (void *)&target;
+            v->sin6_len = sizeof(*v); v->sin6_family = AF_INET6; v->sin6_port = htons(62078);
+            if (inet_pton(AF_INET6, destination, &v->sin6_addr) != 1) { errno = EINVAL; break; }
+            if (IN6_IS_ADDR_LINKLOCAL(&v->sin6_addr)) v->sin6_scope_id = scope;
+            length = sizeof(*v);
         } else {
             struct sockaddr_in *v = (void *)&target;
             v->sin_len = sizeof(*v); v->sin_family = AF_INET; v->sin_port = htons(62078);
@@ -119,6 +139,9 @@ static void probeScoped(NSString *label, const char *destination, const char *so
     NSData *json = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:NULL];
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
 }
+static void probeScoped(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface) {
+    probeAddress(label, destination, source, unixSocket, loopbackInterface, AF_INET, 0);
+}
 static void probe(NSString *label, const char *destination, const char *source, BOOL unixSocket) {
     probeScoped(label, destination, source, unixSocket, NO);
 }
@@ -128,8 +151,27 @@ int main(void) {
         probe(@"lockdown-unix", "/var/run/lockdown.sock", NULL, YES);
         struct ifaddrs *interfaces = NULL;
         if (getifaddrs(&interfaces)) return 1;
+        probeAddress(@"ipv6-loopback-default", "::1", NULL, NO, NO, AF_INET6, 0);
         NSMutableSet *seen = [NSMutableSet set];
+        unsigned int ipv6Cases = 0;
         for (struct ifaddrs *p = interfaces; p; p = p->ifa_next) {
+            if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET6 && (p->ifa_flags & IFF_UP) &&
+                p->ifa_name && (!strcmp(p->ifa_name, "en0") || !strncmp(p->ifa_name, "pdp_ip", 6)) && ipv6Cases < 12) {
+                struct sockaddr_in6 v = *(struct sockaddr_in6 *)p->ifa_addr;
+                unsigned int scope = if_nametoindex(p->ifa_name);
+                if (IN6_IS_ADDR_LINKLOCAL(&v.sin6_addr)) {
+                    v.sin6_addr.s6_addr[2] = 0; v.sin6_addr.s6_addr[3] = 0;
+                }
+                char ip6[INET6_ADDRSTRLEN];
+                if (!inet_ntop(AF_INET6, &v.sin6_addr, ip6, sizeof(ip6))) continue;
+                NSString *key6 = [NSString stringWithFormat:@"%s-%s", p->ifa_name, ip6];
+                if ([seen containsObject:key6]) continue;
+                [seen addObject:key6]; ipv6Cases++;
+                NSString *name6 = [NSString stringWithFormat:@"%s-ipv6-%u", p->ifa_name, ipv6Cases];
+                probeAddress([name6 stringByAppendingString:@"-direct"], ip6, NULL, NO, NO, AF_INET6, scope);
+                probeAddress([name6 stringByAppendingString:@"-bound-loopback"], "::1", ip6, NO, NO, AF_INET6, scope);
+                probeAddress([name6 stringByAppendingString:@"-lo0-bound-loopback"], "::1", ip6, NO, YES, AF_INET6, scope);
+            }
             if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET || !(p->ifa_flags & IFF_UP)) continue;
             if (strcmp(p->ifa_name, "en0") && strncmp(p->ifa_name, "pdp_ip", 6)) continue;
             char ip[INET_ADDRSTRLEN];
