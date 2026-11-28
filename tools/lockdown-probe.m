@@ -165,14 +165,20 @@ static void probeScoped(NSString *label, const char *destination, const char *so
 static void probe(NSString *label, const char *destination, const char *source, BOOL unixSocket) {
     probeScoped(label, destination, source, unixSocket, NO);
 }
-static void probeBoundSelf(NSString *label, const char *address, BOOL bindInterface) {
+static void probeBoundSelf(NSString *label, const char *address, const char *interfaceName, unsigned int scopeMask) {
     NSMutableDictionary *out = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
     int listener = -1, client = -1, accepted = -1; NSString *stage = @"listen-socket"; int error = 0;
     do {
         listener = socket(AF_INET, SOCK_STREAM, 0); if (listener < 0) break;
         int one = 1;
         if (setsockopt(listener, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) break;
+        unsigned int index = if_nametoindex(interfaceName);
+        if (!index) { errno = ENXIO; break; }
         struct sockaddr_in local = { .sin_len = sizeof(local), .sin_family = AF_INET };
+        if (scopeMask & 1u) {
+            stage = @"listener-bound-interface";
+            if (setsockopt(listener, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
+        }
         if (inet_pton(AF_INET, address, &local.sin_addr) != 1) { errno = EINVAL; break; }
         stage = @"listener-bind";
         if (bind(listener, (struct sockaddr *)&local, sizeof(local)) || listen(listener, 1)) break;
@@ -181,10 +187,9 @@ static void probeBoundSelf(NSString *label, const char *address, BOOL bindInterf
         out[@"port"] = @(ntohs(local.sin_port));
         client = socket(AF_INET, SOCK_STREAM, 0); if (client < 0) break;
         if (setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) break;
-        if (bindInterface) {
+        if (scopeMask & 2u) {
             stage = @"client-bound-interface";
-            unsigned int index = if_nametoindex("pdp_ip0");
-            if (!index || setsockopt(client, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
+            if (setsockopt(client, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
         }
         if (fcntl(client, F_SETFL, O_NONBLOCK)) break;
         stage = @"connect";
@@ -340,9 +345,11 @@ int main(int argc, const char *argv[]) {
                 if (!inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, ip, sizeof(ip))) continue;
                 NSString *key = [NSString stringWithUTF8String:ip];
                 if ([tested containsObject:key]) continue;
-                [tested addObject:key]; NSString *name = [NSString stringWithUTF8String:p->ifa_name];
-                probeBoundSelf([name stringByAppendingString:@"-listener-address"], ip, NO);
-                probeBoundSelf([name stringByAppendingString:@"-listener-address-client-bound-interface"], ip, YES);
+                NSString *name = [NSString stringWithUTF8String:p->ifa_name];
+                probeBoundSelf([name stringByAppendingString:@"-listener-address"], ip, p->ifa_name, 0);
+                probeBoundSelf([name stringByAppendingString:@"-client-bound-if"], ip, p->ifa_name, 2u);
+                probeBoundSelf([name stringByAppendingString:@"-listener-bound-if"], ip, p->ifa_name, 1u);
+                probeBoundSelf([name stringByAppendingString:@"-both-bound-if"], ip, p->ifa_name, 3u);
             }
             freeifaddrs(items); return 0;
         }
