@@ -1,0 +1,31 @@
+name: Build lockdown transport probe
+on:
+  push:
+    branches: [main]
+    paths: ['tools/**', '.github/workflows/probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  probe:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Compile and sign diagnostic
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install ldid
+          mkdir -p probe-output
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror -framework Foundation tools/lockdown-probe.m -o probe-output/lockdown-probe
+          plutil -lint tools/Probe.entitlements
+          ldid -Stools/Probe.entitlements probe-output/lockdown-probe
+          shasum -a 256 probe-output/lockdown-probe > probe-output/lockdown-probe.sha256
+      - name: Publish diagnostic assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "probe-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" probe-output/lockdown-probe probe-output/lockdown-probe.sha256 --repo "$GITHUB_REPOSITORY" --title "Lockdown transport diagnostic $GITHUB_SHA" --notes "Standalone QueryType-only transport diagnostic. Does not install or modify the tweak, pairing data, routes or services." --prerelease
