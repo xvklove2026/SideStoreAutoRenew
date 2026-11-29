@@ -141,15 +141,30 @@ static int buildRestoreRequest(const SRARoute *original, SRARoute *output) {
     *output = request;
     return 0;
 }
-static int restoreRoute(struct in_addr address, const SRARoute *original) {
+static int restoreRoute(struct in_addr address, const SRARoute *original, const SRARoute *temporary, unsigned temporaryIndex) {
     SRARoute current = {0};
-    if (readRoute(address, &current)) return -1;
+    int readResult = -1;
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        readResult = readRoute(address, &current);
+        if (!readResult) break;
+    }
+    if (readResult) return -1;
     if (sameRoute(&current, original)) return 0;
+    SRARoute expected = *temporary;
+    expected.aligned.rtm_index = temporaryIndex;
+    // Interface switching may select a different MTU. Other identity fields
+    // must still match our request before any restoration write is allowed.
+    uint32_t mtu = metricWord(&current, 1);
+    memcpy((unsigned char *)&expected.aligned.rtm_rmx + sizeof(uint32_t), &mtu, sizeof(mtu));
+    if (!mtu || !sameRoute(&current, &expected)) {
+        fputs("restore conflict: current route differs from temporary plan; no write.\n", stderr);
+        errno = ESTALE; return -1;
+    }
     SRARoute request = {0}, reply = {0};
     if (buildRestoreRequest(original, &request)) return -1;
     int exchangeResult = exchangeRoute(&request, &reply);
     int exchangeError = exchangeResult ? errno : 0;
-    int readResult = readRoute(address, &current);
+    readResult = readRoute(address, &current);
     int readError = readResult ? errno : 0;
     bool verified = !readResult && sameRoute(&current, original);
     printf("restore exchangeResult=%d exchangeErrno=%d readResult=%d readErrno=%d verified=%d\n", exchangeResult, exchangeError, readResult, readError, verified); fflush(stdout);
@@ -235,6 +250,7 @@ int main(int argc, const char *argv[]) {
             close(ready[0]); close(done[1]);
             SRARoute check = {0}, reply = {0};
             const char *mutationStage = "initial-read";
+            bool mutationAttempted = false;
             int mutation = readRoute(address, &check);
             int mutationError = mutation ? errno : 0;
             if (!mutation && !sameRoute(&check, &original)) {
@@ -242,6 +258,7 @@ int main(int argc, const char *argv[]) {
             }
             if (!mutation && apply) {
                 mutationStage = "change-exchange";
+                mutationAttempted = true;
                 mutation = exchangeRoute(&change, &reply); mutationError = mutation ? errno : 0;
             }
             int readyState = 0;
@@ -264,10 +281,10 @@ int main(int argc, const char *argv[]) {
                 if (guardianTimeout && !(waitResult && waitError == ETIMEDOUT)) { mutation = -1; mutationError = EPROTO; }
             }
             int restored;
-            if (guardianCheck) {
+            if (guardianCheck || !mutationAttempted) {
                 restored = readRoute(address, &check);
                 if (!restored && !sameRoute(&check, &original)) { restored = -1; errno = ESTALE; }
-            } else restored = restoreRoute(address, &original);
+            } else restored = restoreRoute(address, &original, &change, loopLink.sdl_index);
             printf("guardian readonly=%d mutation=%d restored=%d errno=%d\n", guardianCheck, mutation, restored == 0, restored ? errno : 0); fflush(stdout);
             close(done[0]); _exit(restored ? 2 : mutation ? 1 : 0);
         }
