@@ -51,7 +51,7 @@ PLIST
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: com.xx.autosidestore
 Name: SideStore Auto Renew
-Version: 0.3.5~native1
+Version: 0.3.6~hybrid1
 Architecture: $APELIN_ARCHITECTURE
 Description: Schedule SideStore refresh with selectable weekdays and local time.
 Maintainer: xx

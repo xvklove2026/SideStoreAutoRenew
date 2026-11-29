@@ -350,7 +350,10 @@ static int SRARelayConnect(int fd, const struct sockaddr *address, socklen_t len
         errno = incomingError;
         return SRAOriginalConnect(fd, address, length);
     }
-    if (!haveCurrent) { errno = ENETUNREACH; return -1; }
+    if (!haveCurrent) {
+        errno = incomingError;
+        return SRAOriginalConnect(fd, address, length);
+    }
     errno = incomingError;
     int type = 0; socklen_t typeSize = sizeof(type);
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &typeSize) != 0 || type != SOCK_STREAM) return SRAOriginalConnect(fd, address, length);

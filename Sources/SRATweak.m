@@ -5,10 +5,9 @@
 #import "SRACommon.h"
 #import "SRADirect.h"
 #import "SRARelay.h"
-#import "SRACellular.h"
 
-// Isolated transport comparison: keep path classification, preserve SideStore's own VPN configuration.
-static const BOOL SRANativeTransportTrial = YES;
+// Enable the Wi-Fi relay while preserving SideStore's native cellular classification.
+static const BOOL SRANativeTransportTrial = NO;
 static int SRARequestToken, SRAStatusToken, SRADiagnosticToken, SRAPhaseToken;
 static void SRAPublishPhase(SRARefreshPhase phase, NSInteger code) {
     uint64_t value = ((uint64_t)(uint32_t)(int32_t)code << 32) | phase;
@@ -235,13 +234,10 @@ static void SRATick(void) {
 __attribute__((constructor)) static void SRAInitialize(void) {
     SRABackground = UIBackgroundTaskInvalid;
     if (SRAIsSideStoreProcess()) {
-        // Classify paths before launch-time connection configuration is read.
-        SRAInstallCellularClient();
-        if (!SRANativeTransportTrial) SRAInstallDirectConnection();
-        else os_log(SRALog(), "NativeTransportTrial useLocalVPN=%d remoteConfigured=%d build=%{public}s",
-                    [NSUserDefaults.standardUserDefaults boolForKey:@"useLocalVPN"],
-                    [NSUserDefaults.standardUserDefaults stringForKey:@"RemoteServerIp"].length > 0,
-                    APELIN_BUILD_ID);
+        // Keep native path classification so SideStore's CellularRefreshManager
+        // can detect cellular-only connectivity and run its configured shortcuts.
+        SRAInstallDirectConnection();
+        os_log(SRALog(), "Wi-Fi relay/native cellular path selection initialized build=%{public}s", APELIN_BUILD_ID);
     }
     os_log(SRALog(), "ApelinLoaded %{public}s", APELIN_BUILD_ID);
     dispatch_async(dispatch_get_main_queue(), ^{
