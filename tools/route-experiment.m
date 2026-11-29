@@ -295,6 +295,26 @@ static int lifecycleFixture(struct in_addr address, const SRARoute *original, co
     printf("recovery-self-test case=lifecycle-%s passed=%d guardianReaped=1 childMockWrites=%u parentMockWrites=%u realRouteWrites=0\n", conflict ? "conflict" : "takeover", passed, report.writes, fixture.writes);
     return passed ? 0 : -1;
 }
+// Read both dependencies again immediately before the owning guardian may write.
+// This detects drift; routing sockets do not offer an atomic compare-and-change.
+static int verifyBaselines(struct in_addr address, const SRARoute *original, struct in_addr loopAddress, const SRARoute *loop, SRAReadRoute readFunction, const char **stage) {
+    SRARoute current = {0};
+    *stage = "initial-read";
+    if (readFunction(address, &current)) return -1;
+    if (!sameRoute(&current, original)) { *stage = "baseline-mismatch"; errno = ESTALE; return -1; }
+    *stage = "loopback-baseline-read";
+    if (readFunction(loopAddress, &current)) return -1;
+    if (!sameRoute(&current, loop)) { *stage = "loopback-baseline-mismatch"; errno = ESTALE; return -1; }
+    return 0;
+}
+static struct { SRARoute routes[2]; unsigned calls, failAt; } baselineFixture;
+static int baselineFixtureRead(struct in_addr address, SRARoute *output) {
+    (void)address;
+    unsigned call = ++baselineFixture.calls;
+    if (call == baselineFixture.failAt) { errno = ETIMEDOUT; return -1; }
+    if (call > 2) { errno = EPROTO; return -1; }
+    *output = baselineFixture.routes[call - 1]; return 0;
+}
 static bool baselineAddresses(const SRARoute *route, struct in_addr address, unsigned index) {
     if (!index || route->aligned.rtm_index != index || route->aligned.rtm_addrs != 0x33) return false;
     const unsigned bits[] = {RTA_DST, SRA_RTA_GATEWAY, SRA_RTA_IFA};
@@ -434,6 +454,21 @@ static int recoverySelfTest(void) {
     addressPassed = addressPassed && !baselineAddresses(&malformed, address, 2);
     printf("recovery-self-test case=baseline-addresses passed=%d realRouteWrites=0\n", addressPassed);
     if (!addressPassed) ++failures;
+    const char *baselineNames[] = {"stable", "cell-read-failure", "loop-read-failure", "cell-drift", "loop-drift"};
+    for (unsigned i = 0; i < 5; ++i) {
+        memset(&baselineFixture, 0, sizeof(baselineFixture));
+        baselineFixture.routes[0] = original; baselineFixture.routes[1] = plan.states[2];
+        if (i == 1 || i == 2) baselineFixture.failAt = i;
+        if (i == 3) baselineFixture.routes[0].aligned.rtm_index = 9;
+        if (i == 4) baselineFixture.routes[1].aligned.rtm_index = 9;
+        const char *stage = NULL; errno = 0;
+        int rc = verifyBaselines(address, &original, loopAddress.sin_addr, &plan.states[2], baselineFixtureRead, &stage);
+        int saved = rc ? errno : 0;
+        const char *expectedStage = i == 1 ? "initial-read" : i == 3 ? "baseline-mismatch" : i == 4 ? "loopback-baseline-mismatch" : "loopback-baseline-read";
+        bool passed = (rc == 0) == (i == 0) && saved == (i == 0 ? 0 : i <= 2 ? ETIMEDOUT : ESTALE) && baselineFixture.calls == ((i == 1 || i == 3) ? 1u : 2u) && !strcmp(stage, expectedStage);
+        printf("recovery-self-test case=baseline-%s passed=%d reads=%u realRouteWrites=0\n", baselineNames[i], passed, baselineFixture.calls);
+        if (!passed) ++failures;
+    }
     if (lifecycleFixture(address, &original, &plan, false)) ++failures;
     if (lifecycleFixture(address, &original, &plan, true)) ++failures;
     printf("recovery-self-test failures=%u realRouteWrites=0\n", failures);
@@ -534,23 +569,8 @@ int main(int argc, const char *argv[]) {
             SRARoute check = {0}, reply = {0};
             const char *mutationStage = "initial-read";
             bool mutationAttempted = false;
-            int mutation = readRoute(address, &check);
+            int mutation = verifyBaselines(address, &original, loopDestination, &loopSnapshot, readRoute, &mutationStage);
             int mutationError = mutation ? errno : 0;
-            if (!mutation && !sameRoute(&check, &original)) {
-                mutationStage = "baseline-mismatch"; mutation = -1; mutationError = ESTALE;
-            }
-            if (!mutation) {
-                // The recovery model also depends on lo0's identity and metrics.
-                // Re-read it in the owning process before any possible write.
-                mutationStage = "loopback-baseline-read";
-                SRARoute freshLoop = {0};
-                mutation = readRoute(loopDestination, &freshLoop);
-                mutationError = mutation ? errno : 0;
-                if (!mutation && !sameRoute(&freshLoop, &loopSnapshot)) {
-                    mutationStage = "loopback-baseline-mismatch";
-                    mutation = -1; mutationError = ESTALE;
-                }
-            }
             if (!mutation && apply) {
                 mutationStage = "change-exchange";
                 mutationAttempted = true;
