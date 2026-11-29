@@ -81,6 +81,7 @@ static int readRoute(struct in_addr address, SRARoute *reply) {
     return exchangeRoute(&request, reply);
 }
 static const struct sockaddr *routeAddress(const SRARoute *route, unsigned bit) {
+    if (!route || route->aligned.rtm_msglen < sizeof(struct rt_msghdr) || route->aligned.rtm_msglen > sizeof(route->bytes)) return NULL;
     size_t offset = sizeof(struct rt_msghdr);
     for (unsigned i = 1; i && i <= bit; i <<= 1) {
         if (!(route->aligned.rtm_addrs & i)) continue;
@@ -120,6 +121,9 @@ static bool sameRoute(const SRARoute *a, const SRARoute *b) {
         ((unsigned)a->aligned.rtm_flags & mask) != ((unsigned)b->aligned.rtm_flags & mask)) return false;
     for (unsigned bit = 1; bit <= SRA_RTA_IFA; bit <<= 1) {
         const struct sockaddr *x = routeAddress(a, bit), *y = routeAddress(b, bit);
+        if (a->aligned.rtm_addrs & bit) {
+            if (!x || !y || x->sa_len < 2 || y->sa_len < 2) return false;
+        }
         if (!!x != !!y) return false;
         if (x && (x->sa_len != y->sa_len || memcmp(x, y, x->sa_len))) return false;
     }
@@ -290,6 +294,17 @@ static int lifecycleFixture(struct in_addr address, const SRARoute *original, co
     printf("recovery-self-test case=lifecycle-%s passed=%d guardianReaped=1 childMockWrites=%u parentMockWrites=%u realRouteWrites=0\n", conflict ? "conflict" : "takeover", passed, report.writes, fixture.writes);
     return passed ? 0 : -1;
 }
+static bool baselineAddresses(const SRARoute *route, struct in_addr address, unsigned index) {
+    if (!index || route->aligned.rtm_index != index || route->aligned.rtm_addrs != 0x33) return false;
+    const unsigned bits[] = {RTA_DST, SRA_RTA_GATEWAY, SRA_RTA_IFA};
+    for (unsigned i = 0; i < 3; ++i) {
+        const struct sockaddr_in *sa = (const void *)routeAddress(route, bits[i]);
+        if (!sa || sa->sin_len != sizeof(*sa) || sa->sin_family != AF_INET || sa->sin_port || sa->sin_addr.s_addr != address.s_addr) return false;
+    }
+    const struct sockaddr_dl *link = (const void *)routeAddress(route, SRA_RTA_IFP);
+    if (!link || link->sdl_family != AF_LINK || link->sdl_len < offsetof(struct sockaddr_dl, sdl_data) || link->sdl_len > sizeof(*link) || link->sdl_index != index) return false;
+    return (unsigned)link->sdl_nlen + link->sdl_alen + link->sdl_slen <= link->sdl_len - offsetof(struct sockaddr_dl, sdl_data);
+}
 static bool experimentalProfile(const SRARoute *route, unsigned cellularAddresses, bool wifiIPv4) {
     return cellularAddresses == 1 && !wifiIPv4 &&
         ((unsigned)route->aligned.rtm_flags & ~0x40u) == 0x10200005u &&
@@ -400,6 +415,22 @@ static int recoverySelfTest(void) {
     profilePassed = profilePassed && !experimentalProfile(&profile, 1, false);
     printf("recovery-self-test case=experimental-profile passed=%d realRouteWrites=0\n", profilePassed);
     if (!profilePassed) ++failures;
+    SRARoute malformed = original;
+    malformed.aligned.rtm_msglen = sizeof(struct rt_msghdr);
+    bool parserPassed = !sameRoute(&malformed, &malformed) && !baselineAddresses(&malformed, address, 2);
+    malformed = original; malformed.bytes[sizeof(struct rt_msghdr)] = 0;
+    parserPassed = parserPassed && !sameRoute(&malformed, &malformed);
+    malformed = original; malformed.aligned.rtm_msglen = sizeof(malformed.bytes) + 1;
+    parserPassed = parserPassed && !routeAddress(&malformed, RTA_DST);
+    printf("recovery-self-test case=malformed-route passed=%d realRouteWrites=0\n", parserPassed);
+    if (!parserPassed) ++failures;
+    bool addressPassed = baselineAddresses(&original, address, 2) && !baselineAddresses(&original, address, 1);
+    malformed = original;
+    struct sockaddr_in *wrongGateway = (void *)routeAddress(&malformed, SRA_RTA_GATEWAY);
+    wrongGateway->sin_addr.s_addr ^= htonl(1);
+    addressPassed = addressPassed && !baselineAddresses(&malformed, address, 2);
+    printf("recovery-self-test case=baseline-addresses passed=%d realRouteWrites=0\n", addressPassed);
+    if (!addressPassed) ++failures;
     if (lifecycleFixture(address, &original, &plan, false)) ++failures;
     if (lifecycleFixture(address, &original, &plan, true)) ++failures;
     printf("recovery-self-test failures=%u realRouteWrites=0\n", failures);
@@ -446,7 +477,7 @@ int main(int argc, const char *argv[]) {
         if (!(original.aligned.rtm_flags & RTF_HOST) || original.aligned.rtm_index != cellularIndex || !destination || destination->sin_len < sizeof(*destination) || destination->sin_family != AF_INET || destination->sin_addr.s_addr != address.s_addr) {
             fputs("Unexpected original route; no change.\n", stderr); return 1;
         }
-        bool eligible = experimentalProfile(&original, cellularAddresses, wifiIPv4);
+        bool eligible = experimentalProfile(&original, cellularAddresses, wifiIPv4) && baselineAddresses(&original, address, cellularIndex);
         printf("experimentEligibility eligible=%d cellularAddresses=%u wifiIPv4=%d routeWrites=0\n", eligible, cellularAddresses, wifiIPv4); fflush(stdout);
         if (apply && !eligible) { fputs("Experimental baseline outside reviewed profile; no change.\n", stderr); return 78; }
         char host[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &address, host, sizeof(host));
