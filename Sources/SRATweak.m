@@ -5,6 +5,7 @@
 #import "SRACommon.h"
 #import "SRADirect.h"
 #import "SRARelay.h"
+#import "SRACellular.h"
 
 // Enable the Wi-Fi relay while preserving SideStore's native cellular classification.
 static const BOOL SRANativeTransportTrial = NO;
@@ -234,10 +235,11 @@ static void SRATick(void) {
 __attribute__((constructor)) static void SRAInitialize(void) {
     SRABackground = UIBackgroundTaskInvalid;
     if (SRAIsSideStoreProcess()) {
-        // Keep native path classification so SideStore's CellularRefreshManager
-        // can detect cellular-only connectivity and run its configured shortcuts.
+        // Keep real network classification, but use the ordinary in-app refresh
+        // path instead of CellularRefreshManager's external data-toggle shortcuts.
+        SRAInstallNoShortcutClient();
         SRAInstallDirectConnection();
-        os_log(SRALog(), "Wi-Fi relay/native cellular path selection initialized build=%{public}s", APELIN_BUILD_ID);
+        os_log(SRALog(), "Wi-Fi relay/in-app no-shortcut policy initialized build=%{public}s", APELIN_BUILD_ID);
     }
     os_log(SRALog(), "ApelinLoaded %{public}s", APELIN_BUILD_ID);
     dispatch_async(dispatch_get_main_queue(), ^{

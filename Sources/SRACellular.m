@@ -5,8 +5,41 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <errno.h>
+#include <string.h>
 
 extern void MSHookFunction(void *, void *, void **);
+#import <objc/runtime.h>
+extern void MSHookMessageEx(Class, SEL, IMP, IMP *);
+
+static BOOL (*SRAOriginalCellularEnabled)(id, SEL);
+static BOOL SRACellularEnabledWithoutShortcuts(id receiver, SEL selector) {
+    if (receiver != NSUserDefaults.standardUserDefaults)
+        return SRAOriginalCellularEnabled(receiver, selector);
+    static unsigned count;
+    if (__atomic_add_fetch(&count, 1, __ATOMIC_RELAXED) <= 8)
+        os_log(SRALog(), "In-app refresh: cellular shortcut mode disabled build=%{public}s", APELIN_BUILD_ID);
+    return NO;
+}
+
+void SRAInstallNoShortcutClient(void) {
+    if (![[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleExecutable"] isEqualToString:@"SideStore"]) return;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SEL getter = NSSelectorFromString(@"isCellularRefreshEnabled");
+        Method method = class_getInstanceMethod(NSUserDefaults.class, getter);
+        char result[16] = {0};
+        if (method) method_getReturnType(method, result, sizeof(result));
+        if (!method || method_getNumberOfArguments(method) != 2 ||
+            (strcmp(result, @encode(BOOL)) != 0 && strcmp(result, "B") != 0)) {
+            os_log_error(SRALog(), "In-app refresh: cellular preference getter unavailable or incompatible build=%{public}s", APELIN_BUILD_ID);
+            return;
+        }
+        MSHookMessageEx(NSUserDefaults.class, getter, (IMP)SRACellularEnabledWithoutShortcuts,
+                        (IMP *)&SRAOriginalCellularEnabled);
+        os_log(SRALog(), "In-app refresh preference hook ready=%d build=%{public}s",
+               SRAOriginalCellularEnabled != NULL, APELIN_BUILD_ID);
+    });
+}
 
 // Hook Network.framework's C entry point instead of the Swift value-type
 // wrapper. Its ABI is nw_path_t + nw_interface_type_t -> bool, which avoids
