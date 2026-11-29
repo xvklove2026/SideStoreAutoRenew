@@ -15,6 +15,8 @@
 #define SRA_RTF_STATIC 0x800
 #define SRA_RTF_IFSCOPE 0x1000000
 #define SRA_RTV_MTU 0x1
+#define SRA_RTV_RPIPE 0x8
+#define SRA_RTV_SPIPE 0x10
 
 typedef union { struct rt_msghdr aligned; unsigned char bytes[8192]; } SRARoute;
 static int sequence;
@@ -105,14 +107,14 @@ static void printRouteShape(const SRARoute *route) {
         const struct sockaddr *sa = routeAddress(route, bit);
         if (sa) printf(" addr%u_family=%u_len=%u", bit, (unsigned)sa->sa_family, (unsigned)sa->sa_len);
     }
-    printf(" mtu=%u metricLocks=0x%x\n", metricWord(route, 1), metricWord(route, 0)); fflush(stdout);
+    printf(" mtu=%u metricLocks=0x%x recvpipe=%u sendpipe=%u\n", metricWord(route, 1), metricWord(route, 0), metricWord(route, 4), metricWord(route, 5)); fflush(stdout);
 }
 static bool sameRoute(const SRARoute *a, const SRARoute *b) {
     const unsigned supportedAddresses = RTA_DST | SRA_RTA_GATEWAY | 4u | 8u | SRA_RTA_IFP | SRA_RTA_IFA;
     if (((unsigned)a->aligned.rtm_addrs | (unsigned)b->aligned.rtm_addrs) & ~supportedAddresses) return false;
     if (a->aligned.rtm_addrs != b->aligned.rtm_addrs) return false;
-    // Ignore volatile counters, but include the interface-dependent MTU.
-    if (metricWord(a, 0) != metricWord(b, 0) || metricWord(a, 1) != metricWord(b, 1)) return false;
+    // Ignore volatile counters; compare configuration changed by interface callbacks.
+    if (metricWord(a, 0) != metricWord(b, 0) || metricWord(a, 1) != metricWord(b, 1) || metricWord(a, 4) != metricWord(b, 4) || metricWord(a, 5) != metricWord(b, 5)) return false;
     const unsigned mask = ~(unsigned)0x40; // RTF_DONE is a reply status.
     if (a->aligned.rtm_index != b->aligned.rtm_index ||
         ((unsigned)a->aligned.rtm_flags & mask) != ((unsigned)b->aligned.rtm_flags & mask)) return false;
@@ -143,10 +145,8 @@ static int buildRestoreRequest(const SRARoute *original, SRARoute *output) {
     request.aligned.rtm_type = SRA_RTM_CHANGE;
     request.aligned.rtm_index = (original->aligned.rtm_flags & SRA_RTF_IFSCOPE) ? original->aligned.rtm_index : 0;
     request.aligned.rtm_flags = original->aligned.rtm_flags & ~0x40; // no reply-only RTF_DONE
-    request.aligned.rtm_inits = SRA_RTV_MTU; // Restore only the metric affected by interface switching.
-    uint32_t locks = metricWord(original, 0), mtu = metricWord(original, 1);
-    memcpy(&request.aligned.rtm_rmx, &locks, sizeof(locks));
-    memcpy((unsigned char *)&request.aligned.rtm_rmx + sizeof(locks), &mtu, sizeof(mtu));
+    request.aligned.rtm_inits = SRA_RTV_MTU | SRA_RTV_RPIPE | SRA_RTV_SPIPE;
+    request.aligned.rtm_rmx = original->aligned.rtm_rmx;
     for (unsigned bit = 1; bit <= SRA_RTA_IFA; bit <<= 1) {
         const struct sockaddr *sa = routeAddress(original, bit);
         if (sa && appendAddress(&request, bit, sa)) return -1;
@@ -192,7 +192,11 @@ static int buildRecoveryPlan(const SRARoute *original, const struct sockaddr_dl 
     // Ordered kernel stages: gateway replaced before interface selection.
     if (snapshotWithAddresses(original, gateway, oldIFP, oldIFA, original->aligned.rtm_index, originalMTU, &plan->states[0]) ||
         snapshotWithAddresses(original, gateway, (const void *)loopLink, oldIFA, loopLink->sdl_index, expectedMTU, &plan->states[1]) ||
-        snapshotWithAddresses(original, gateway, (const void *)loopLink, (const void *)loopAddress, loopLink->sdl_index, expectedMTU, &plan->states[2])) return -1;
+        snapshotWithAddresses(original, gateway, (const void *)loopLink, (const void *)loopAddress, loopLink->sdl_index, loopMTU, &plan->states[2])) return -1;
+    // lo_rtrequest overwrites MTU and both pipes even when metrics are locked.
+    uint32_t pipe = 3u * 16384u; // xnu-8792.81.2 if_loop.c: 3 * LOMTU, not 3 * current MTU.
+    memcpy((unsigned char *)&plan->states[2].aligned.rtm_rmx + 4 * sizeof(uint32_t), &pipe, sizeof(pipe));
+    memcpy((unsigned char *)&plan->states[2].aligned.rtm_rmx + 5 * sizeof(uint32_t), &pipe, sizeof(pipe));
     plan->count = 3; return 0;
 }
 static bool matchesRecoveryPlan(const SRARoute *route, const SRARecoveryPlan *plan) {
@@ -362,6 +366,25 @@ static int recoverySelfTest(void) {
     bool fallbackPassed = firstFailed && second == 0 && fixture.reads == 2 && fixture.writes == 1;
     printf("recovery-self-test case=serial-fallback passed=%d realRouteWrites=0\n", fallbackPassed);
     if (!fallbackPassed) ++failures;
+    for (unsigned word = 4; word <= 5; ++word) {
+        memset(&fixture, 0, sizeof(fixture)); fixture.before = plan.states[2]; fixture.after = original;
+        uint32_t wrong = metricWord(&fixture.before, word) + 1;
+        memcpy((unsigned char *)&fixture.before.aligned.rtm_rmx + word * sizeof(uint32_t), &wrong, sizeof(wrong));
+        int rc = restoreRouteWithIO(address, &original, &plan, fixtureRead, fixtureExchange);
+        bool passed = rc != 0 && errno == ESTALE && fixture.writes == 0;
+        printf("recovery-self-test case=pipe-conflict-%u passed=%d realRouteWrites=0\n", word, passed);
+        if (!passed) ++failures;
+    }
+    SRARoute locked = original; uint32_t lock = SRA_RTV_MTU | SRA_RTV_RPIPE | SRA_RTV_SPIPE;
+    memcpy(&locked.aligned.rtm_rmx, &lock, sizeof(lock));
+    SRARecoveryPlan lockedPlan = {0}; SRARoute lockedRestore = {0};
+    bool lockedPassed = !buildRecoveryPlan(&locked, &loopLink, &loopAddress, 16384, &lockedPlan) &&
+        metricWord(&lockedPlan.states[1], 1) == mtu && metricWord(&lockedPlan.states[2], 1) == 16384 &&
+        metricWord(&lockedPlan.states[2], 4) == 49152 && metricWord(&lockedPlan.states[2], 5) == 49152 &&
+        !buildRestoreRequest(&locked, &lockedRestore) && lockedRestore.aligned.rtm_inits == lock &&
+        metricWord(&lockedRestore, 0) == lock && metricWord(&lockedRestore, 4) == metricWord(&locked, 4) && metricWord(&lockedRestore, 5) == metricWord(&locked, 5);
+    printf("recovery-self-test case=locked-loop-callback passed=%d realRouteWrites=0\n", lockedPassed);
+    if (!lockedPassed) ++failures;
     if (lifecycleFixture(address, &original, &plan, false)) ++failures;
     if (lifecycleFixture(address, &original, &plan, true)) ++failures;
     printf("recovery-self-test failures=%u realRouteWrites=0\n", failures);
