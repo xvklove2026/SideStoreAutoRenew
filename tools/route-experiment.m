@@ -66,7 +66,7 @@ static void printRouteShape(const SRARoute *route) {
         const struct sockaddr *sa = routeAddress(route, bit);
         if (sa) printf(" addr%u_family=%u_len=%u", bit, (unsigned)sa->sa_family, (unsigned)sa->sa_len);
     }
-    putchar('\\n'); fflush(stdout);
+    putchar('\n'); fflush(stdout);
 }
 static bool sameRoute(const SRARoute *a, const SRARoute *b) {
     // Ignore volatile use/ref counters; verify interface, flags and all addressing.
@@ -103,6 +103,10 @@ static int restoreRoute(struct in_addr address, const SRARoute *original) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         bool apply = argc == 2 && !strcmp(argv[1], "--apply-temporary");
+        if (apply) {
+            fputs("Mutation disabled pending route message and guardian review; use --preflight.\n", stderr);
+            return 78;
+        }
         if (argc > 1 && !apply && strcmp(argv[1], "--preflight")) return 64;
         struct in_addr address = {0}; unsigned cellularIndex = 0;
         struct sockaddr_dl loopLink = {0};
