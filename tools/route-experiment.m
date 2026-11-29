@@ -250,6 +250,42 @@ static int fixtureExchange(SRARoute *request, SRARoute *reply) {
     if (fixture.exchangeFails) { errno = ETIMEDOUT; return -1; }
     return 0;
 }
+static int reapGuardian(pid_t child, int *status) {
+    pid_t result;
+    do { result = waitpid(child, status, 0); } while (result < 0 && errno == EINTR);
+    return result == child ? 0 : -1;
+}
+static int lifecycleFixture(struct in_addr address, const SRARoute *original, const SRARecoveryPlan *plan, bool conflict) {
+    int channel[2];
+    if (pipe(channel)) return -1;
+    fflush(NULL);
+    pid_t child = fork();
+    if (child < 0) { int saved = errno; close(channel[0]); close(channel[1]); errno = saved; return -1; }
+    if (!child) {
+        close(channel[0]);
+        memset(&fixture, 0, sizeof(fixture));
+        fixture.before = plan->states[2]; fixture.after = fixture.before; fixture.exchangeFails = true;
+        int rc = restoreRouteWithIO(address, original, plan, fixtureRead, fixtureExchange);
+        struct { int result, error; unsigned writes; } report = {rc, rc ? errno : 0, fixture.writes};
+        ssize_t sent = write(channel[1], &report, sizeof(report));
+        close(channel[1]);
+        _exit(sent == sizeof(report) && rc != 0 && report.error == EIO && report.writes == 1 ? 2 : 3);
+    }
+    close(channel[1]);
+    int status = 0;
+    int reaped = reapGuardian(child, &status);
+    struct { int result, error; unsigned writes; } report = {0};
+    ssize_t received = read(channel[0], &report, sizeof(report)); close(channel[0]);
+    if (reaped || received != sizeof(report) || !WIFEXITED(status) || WEXITSTATUS(status) != 2 || report.result == 0 || report.error != EIO || report.writes != 1) return -1;
+    // Parent's independent simulated observation, not inherited child mutations.
+    memset(&fixture, 0, sizeof(fixture)); fixture.before = plan->states[2]; fixture.after = *original;
+    if (conflict) fixture.before.aligned.rtm_index = 9;
+    int rc = restoreRouteWithIO(address, original, plan, fixtureRead, fixtureExchange);
+    int error = rc ? errno : 0;
+    bool passed = conflict ? (rc != 0 && error == ESTALE && fixture.writes == 0) : (rc == 0 && fixture.writes == 1 && fixture.reads == 2);
+    printf("recovery-self-test case=lifecycle-%s passed=%d guardianReaped=1 childMockWrites=%u parentMockWrites=%u realRouteWrites=0\n", conflict ? "conflict" : "takeover", passed, report.writes, fixture.writes);
+    return passed ? 0 : -1;
+}
 static int recoverySelfTest(void) {
     struct in_addr address = { .s_addr = htonl(0xc0000201) };
     struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET, .sin_addr = address };
@@ -326,6 +362,8 @@ static int recoverySelfTest(void) {
     bool fallbackPassed = firstFailed && second == 0 && fixture.reads == 2 && fixture.writes == 1;
     printf("recovery-self-test case=serial-fallback passed=%d realRouteWrites=0\n", fallbackPassed);
     if (!fallbackPassed) ++failures;
+    if (lifecycleFixture(address, &original, &plan, false)) ++failures;
+    if (lifecycleFixture(address, &original, &plan, true)) ++failures;
     printf("recovery-self-test failures=%u realRouteWrites=0\n", failures);
     return failures ? 1 : 0;
 }
@@ -466,7 +504,7 @@ int main(int argc, const char *argv[]) {
         } else fputs("Temporary route not verified; test skipped.\n", stderr);
         close(ready[0]);
         if (!guardianTimeout) close(done[1]);
-        int status = 0; if (waitpid(guardian, &status, 0) < 0) return 2;
+        int status = 0; if (reapGuardian(guardian, &status)) return 2;
         if (guardianTimeout) close(done[1]);
         SRARoute final = {0}; bool restored = !readRoute(address, &final) && sameRoute(&final, &original);
         // waitpid above establishes that the guardian can no longer write.
