@@ -318,6 +318,14 @@ static int recoverySelfTest(void) {
         printf("recovery-self-test case=%s passed=%d reads=%u mockWrites=%u errno=%d\n", names[i], passed, fixture.reads, fixture.writes, error);
         if (!passed) ++failures;
     }
+    memset(&fixture, 0, sizeof(fixture)); fixture.before = temporary; fixture.after = temporary; fixture.exchangeFails = true;
+    int first = restoreRouteWithIO(address, &original, &plan, fixtureRead, fixtureExchange);
+    bool firstFailed = first != 0 && errno == EIO && fixture.writes == 1;
+    memset(&fixture, 0, sizeof(fixture)); fixture.before = temporary; fixture.after = original;
+    int second = restoreRouteWithIO(address, &original, &plan, fixtureRead, fixtureExchange);
+    bool fallbackPassed = firstFailed && second == 0 && fixture.reads == 2 && fixture.writes == 1;
+    printf("recovery-self-test case=serial-fallback passed=%d realRouteWrites=0\n", fallbackPassed);
+    if (!fallbackPassed) ++failures;
     printf("recovery-self-test failures=%u realRouteWrites=0\n", failures);
     return failures ? 1 : 0;
 }
@@ -461,6 +469,14 @@ int main(int argc, const char *argv[]) {
         int status = 0; if (waitpid(guardian, &status, 0) < 0) return 2;
         if (guardianTimeout) close(done[1]);
         SRARoute final = {0}; bool restored = !readRoute(address, &final) && sameRoute(&final, &original);
+        // waitpid above establishes that the guardian can no longer write.
+        // A fresh guarded GET inside restoreRoute is still required; no concurrent rescue.
+        if (apply && !restored) {
+            int fallback = restoreRoute(address, &original, &recoveryPlan);
+            int fallbackError = fallback ? errno : 0;
+            restored = !readRoute(address, &final) && sameRoute(&final, &original);
+            printf("parent fallbackResult=%d fallbackErrno=%d restoreVerified=%d guardianReaped=1\n", fallback, fallbackError, restored); fflush(stdout);
+        }
         printf("parent restoreVerified=%d guardianExit=%d\n", restored, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         return restored && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 2;
     }
