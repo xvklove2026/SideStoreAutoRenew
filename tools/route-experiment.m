@@ -28,14 +28,27 @@ static int exchangeRoute(SRARoute *message, SRARoute *reply) {
     h->rtm_pid = getpid(); h->rtm_seq = ++sequence;
     h->rtm_errno = 0;
     int result = -1;
-    const char *stage = "write";
+    const char *stage = "nonblocking";
     unsigned unmatched = 0;
-    ssize_t written = write(fd, message->bytes, h->rtm_msglen);
-    if (written != h->rtm_msglen) { if (written >= 0) errno = EIO; goto end; }
-    stage = "wait-reply";
     int64_t deadline = nowMS() + 1500;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) goto end;
+    stage = "write";
+    for (;;) {
+        if (waitFD(fd, POLLOUT, deadline)) goto end;
+        ssize_t written = write(fd, message->bytes, h->rtm_msglen);
+        if (written == h->rtm_msglen) break;
+        if (written < 0 && h->rtm_type == RTM_GET && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (written >= 0) errno = EIO;
+        goto end; // Never resend a short or otherwise ambiguous route message.
+    }
+    stage = "wait-reply";
     while (waitFD(fd, POLLIN, deadline) == 0) {
         ssize_t count = read(fd, reply->bytes, sizeof(reply->bytes));
+        if (count < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            break;
+        }
         if (count < (ssize_t)sizeof(struct rt_msghdr)) { errno = EPROTO; break; }
         struct rt_msghdr *r = &reply->aligned;
         if (r->rtm_pid != h->rtm_pid || r->rtm_seq != h->rtm_seq) {
