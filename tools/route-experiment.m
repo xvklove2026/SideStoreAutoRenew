@@ -95,6 +95,9 @@ static void printRouteShape(const SRARoute *route) {
     printf(" mtu=%u metricLocks=0x%x\n", metricWord(route, 1), metricWord(route, 0)); fflush(stdout);
 }
 static bool sameRoute(const SRARoute *a, const SRARoute *b) {
+    const unsigned supportedAddresses = RTA_DST | SRA_RTA_GATEWAY | 4u | 8u | SRA_RTA_IFP | SRA_RTA_IFA;
+    if (((unsigned)a->aligned.rtm_addrs | (unsigned)b->aligned.rtm_addrs) & ~supportedAddresses) return false;
+    if (a->aligned.rtm_addrs != b->aligned.rtm_addrs) return false;
     // Ignore volatile counters, but include the interface-dependent MTU.
     if (metricWord(a, 0) != metricWord(b, 0) || metricWord(a, 1) != metricWord(b, 1)) return false;
     const unsigned mask = ~(unsigned)0x40; // RTF_DONE is a reply status.
@@ -139,6 +142,18 @@ static int buildRestoreRequest(const SRARoute *original, SRARoute *output) {
     normalized.aligned.rtm_index = original->aligned.rtm_index;
     if (!sameRoute(original, &normalized)) { errno = EPROTO; return -1; }
     *output = request;
+    return 0;
+}
+static int buildTemporaryRequest(const SRARoute *original, struct in_addr address, const struct sockaddr_dl *loopLink, SRARoute *output) {
+    const struct sockaddr *destination = routeAddress(original, RTA_DST);
+    SRARoute change = {0};
+    change.aligned.rtm_msglen = sizeof(struct rt_msghdr);
+    change.aligned.rtm_version = RTM_VERSION;
+    change.aligned.rtm_type = SRA_RTM_CHANGE;
+    change.aligned.rtm_flags = original->aligned.rtm_flags & ~0x40;
+    struct sockaddr_in source = { .sin_len = sizeof(source), .sin_family = AF_INET, .sin_addr = address };
+    if (appendAddress(&change, RTA_DST, destination) || appendAddress(&change, SRA_RTA_GATEWAY, (const void *)loopLink) || appendAddress(&change, SRA_RTA_IFP, (const void *)loopLink) || appendAddress(&change, SRA_RTA_IFA, (const void *)&source)) return -1;
+    *output = change;
     return 0;
 }
 typedef int (*SRAReadRoute)(struct in_addr, SRARoute *);
@@ -204,12 +219,15 @@ static int recoverySelfTest(void) {
     uint32_t mtu = 1500;
     memcpy((unsigned char *)&original.aligned.rtm_rmx + sizeof(uint32_t), &mtu, sizeof(mtu));
     if (appendAddress(&original, RTA_DST, (void *)&dst) || appendAddress(&original, SRA_RTA_GATEWAY, (void *)&dst) || appendAddress(&original, SRA_RTA_IFP, (void *)&link) || appendAddress(&original, SRA_RTA_IFA, (void *)&dst)) return 1;
-    SRARoute temporary = original; temporary.aligned.rtm_index = 1;
-    struct sockaddr_dl *tempLink = (void *)routeAddress(&temporary, SRA_RTA_IFP);
-    tempLink->sdl_index = 1;
-    const char *names[] = {"already-original", "three-read-failures", "conflict", "restore", "ack-timeout-restored", "ack-timeout-unchanged", "final-read-failure", "retry-then-restore", "zero-mtu", "changed-locks"};
+    struct sockaddr_dl loopLink = { .sdl_len = 8, .sdl_family = AF_LINK, .sdl_index = 1 };
+    SRARoute temporaryRequest = {0};
+    if (buildTemporaryRequest(&original, address, &loopLink, &temporaryRequest)) return 1;
+    SRARoute temporary = temporaryRequest;
+    temporary.aligned.rtm_index = 1;
+    memcpy((unsigned char *)&temporary.aligned.rtm_rmx + sizeof(uint32_t), &mtu, sizeof(mtu));
+    const char *names[] = {"already-original", "three-read-failures", "conflict", "restore", "ack-timeout-restored", "ack-timeout-unchanged", "final-read-failure", "retry-then-restore", "zero-mtu", "changed-locks", "reply-done", "loopback-mtu", "gateway-conflict", "ifa-conflict", "flag-conflict", "extra-address"};
     unsigned failures = 0;
-    for (unsigned i = 0; i < 10; ++i) {
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         memset(&fixture, 0, sizeof(fixture)); fixture.before = temporary; fixture.after = original;
         int expectedError = 0; unsigned expectedWrites = 1, expectedReads = 2;
         if (i == 0) { fixture.before = original; expectedWrites = 0; expectedReads = 1; }
@@ -224,8 +242,20 @@ static int recoverySelfTest(void) {
             memcpy((unsigned char *)&fixture.before.aligned.rtm_rmx + (i == 8 ? sizeof(uint32_t) : 0), &value, sizeof(value));
             expectedError = ESTALE; expectedWrites = 0; expectedReads = 1;
         }
+        if (i == 10) fixture.before.aligned.rtm_flags |= 0x40;
+        if (i == 11) {
+            uint32_t loopMTU = 16384;
+            memcpy((unsigned char *)&fixture.before.aligned.rtm_rmx + sizeof(uint32_t), &loopMTU, sizeof(loopMTU));
+        }
+        if (i >= 12) {
+            if (i == 12) ((struct sockaddr_dl *)(void *)routeAddress(&fixture.before, SRA_RTA_GATEWAY))->sdl_index = 9;
+            if (i == 13) ((struct sockaddr_in *)(void *)routeAddress(&fixture.before, SRA_RTA_IFA))->sin_addr.s_addr ^= htonl(1);
+            if (i == 14) fixture.before.aligned.rtm_flags ^= SRA_RTF_STATIC;
+            if (i == 15 && appendAddress(&fixture.before, 64u, (void *)&dst)) return 1;
+            expectedError = ESTALE; expectedWrites = 0; expectedReads = 1;
+        }
         errno = 0;
-        int rc = restoreRouteWithIO(address, &original, &temporary, 1, fixtureRead, fixtureExchange);
+        int rc = restoreRouteWithIO(address, &original, &temporaryRequest, 1, fixtureRead, fixtureExchange);
         int error = rc ? errno : 0;
         bool passed = (rc == 0) == (expectedError == 0) && error == expectedError && fixture.writes == expectedWrites && fixture.reads == expectedReads;
         if (fixture.writes) {
@@ -299,12 +329,7 @@ int main(int argc, const char *argv[]) {
         if (!apply && !guardianCheck) return 0;
         if (apply && geteuid()) { fputs("Root required for explicitly requested temporary change.\n", stderr); return 77; }
         SRARoute change = {0};
-        change.aligned.rtm_msglen = sizeof(struct rt_msghdr);
-        change.aligned.rtm_version = RTM_VERSION; change.aligned.rtm_type = SRA_RTM_CHANGE;
-        change.aligned.rtm_index = 0;
-        change.aligned.rtm_flags = original.aligned.rtm_flags & ~0x40;
-        struct sockaddr_in source = { .sin_len = sizeof(source), .sin_family = AF_INET, .sin_addr = address };
-        if (appendAddress(&change, RTA_DST, (const void *)destination) || appendAddress(&change, SRA_RTA_GATEWAY, (const void *)&loopLink) || appendAddress(&change, SRA_RTA_IFP, (const void *)&loopLink) || appendAddress(&change, SRA_RTA_IFA, (const void *)&source)) return 1;
+        if (buildTemporaryRequest(&original, address, &loopLink, &change)) return 1;
         // Child owns mutation and restoration. It never calls Foundation after fork.
         // Parent waits for a verified change, tests briefly, then requests restore.
         int ready[2], done[2]; if (pipe(ready)) return 1;
