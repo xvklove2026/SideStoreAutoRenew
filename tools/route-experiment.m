@@ -164,7 +164,8 @@ int main(int argc, const char *argv[]) {
             return 78;
         }
         bool forkCheck = argc == 2 && !strcmp(argv[1], "--fork-readonly");
-        bool guardianCheck = argc == 2 && !strcmp(argv[1], "--guardian-readonly");
+        bool guardianTimeout = argc == 2 && !strcmp(argv[1], "--guardian-readonly-timeout");
+        bool guardianCheck = guardianTimeout || (argc == 2 && !strcmp(argv[1], "--guardian-readonly"));
         if (argc > 2 || (argc == 2 && !apply && !forkCheck && !guardianCheck && strcmp(argv[1], "--preflight"))) return 64;
         struct in_addr address = {0}; unsigned cellularIndex = 0;
         struct sockaddr_dl loopLink = {0};
@@ -254,7 +255,14 @@ int main(int argc, const char *argv[]) {
             }
             printf("guardian stage=%s result=%d errno=%d ready=%d\n", mutationStage, mutation, mutationError, readyState); fflush(stdout);
             (void)write(ready[1], &readyState, sizeof(readyState)); close(ready[1]);
-            if (readyState) (void)waitFD(done[0], POLLIN | POLLHUP, nowMS() + 12000);
+            int waitResult = 0, waitError = 0;
+            int64_t waitStart = nowMS();
+            if (readyState) {
+                waitResult = waitFD(done[0], POLLIN | POLLHUP, waitStart + 12000);
+                waitError = waitResult ? errno : 0;
+                printf("guardian waitResult=%d waitErrno=%d elapsedMS=%lld\n", waitResult, waitError, (long long)(nowMS() - waitStart)); fflush(stdout);
+                if (guardianTimeout && !(waitResult && waitError == ETIMEDOUT)) { mutation = -1; mutationError = EPROTO; }
+            }
             int restored;
             if (guardianCheck) {
                 restored = readRoute(address, &check);
@@ -272,8 +280,10 @@ int main(int argc, const char *argv[]) {
                 probe(@"temporary-cellular-QueryType", host, NULL, NO);
             }
         } else fputs("Temporary route not verified; test skipped.\n", stderr);
-        close(ready[0]); close(done[1]);
+        close(ready[0]);
+        if (!guardianTimeout) close(done[1]);
         int status = 0; if (waitpid(guardian, &status, 0) < 0) return 2;
+        if (guardianTimeout) close(done[1]);
         SRARoute final = {0}; bool restored = !readRoute(address, &final) && sameRoute(&final, &original);
         printf("parent restoreVerified=%d guardianExit=%d\n", restored, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         return restored && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 2;
