@@ -60,6 +60,14 @@ static const struct sockaddr *routeAddress(const SRARoute *route, unsigned bit) 
     }
     return NULL;
 }
+static void printRouteShape(const SRARoute *route) {
+    printf("routeShape flags=0x%x addrs=0x%x index=%u msglen=%u", (unsigned)route->aligned.rtm_flags, (unsigned)route->aligned.rtm_addrs, (unsigned)route->aligned.rtm_index, (unsigned)route->aligned.rtm_msglen);
+    for (unsigned bit = 1; bit <= SRA_RTA_IFA; bit <<= 1) {
+        const struct sockaddr *sa = routeAddress(route, bit);
+        if (sa) printf(" addr%u_family=%u_len=%u", bit, (unsigned)sa->sa_family, (unsigned)sa->sa_len);
+    }
+    putchar('\\n'); fflush(stdout);
+}
 static bool sameRoute(const SRARoute *a, const SRARoute *b) {
     // Ignore volatile use/ref counters; verify interface, flags and all addressing.
     const unsigned mask = ~(unsigned)0x40; // RTF_DONE is a reply status.
@@ -113,6 +121,7 @@ int main(int argc, const char *argv[]) {
         if (!address.s_addr || !cellularIndex || !loopLink.sdl_len) return 1;
         SRARoute original = {0};
         if (readRoute(address, &original)) { perror("preflight route"); return 1; }
+        printRouteShape(&original);
         const struct sockaddr_in *destination = (const void *)routeAddress(&original, RTA_DST);
         if (!(original.aligned.rtm_flags & RTF_HOST) || original.aligned.rtm_index != cellularIndex || !destination || destination->sin_len < sizeof(*destination) || destination->sin_family != AF_INET || destination->sin_addr.s_addr != address.s_addr) {
             fputs("Unexpected original route; no change.\n", stderr); return 1;
