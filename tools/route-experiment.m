@@ -290,6 +290,12 @@ static int lifecycleFixture(struct in_addr address, const SRARoute *original, co
     printf("recovery-self-test case=lifecycle-%s passed=%d guardianReaped=1 childMockWrites=%u parentMockWrites=%u realRouteWrites=0\n", conflict ? "conflict" : "takeover", passed, report.writes, fixture.writes);
     return passed ? 0 : -1;
 }
+static bool experimentalProfile(const SRARoute *route, unsigned cellularAddresses, bool wifiIPv4) {
+    return cellularAddresses == 1 && !wifiIPv4 &&
+        ((unsigned)route->aligned.rtm_flags & ~0x40u) == 0x10200005u &&
+        route->aligned.rtm_addrs == 0x33 && metricWord(route, 0) == 0 &&
+        metricWord(route, 1) == 1500 && metricWord(route, 4) == 49152 && metricWord(route, 5) == 49152;
+}
 static int recoverySelfTest(void) {
     struct in_addr address = { .s_addr = htonl(0xc0000201) };
     struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET, .sin_addr = address };
@@ -385,6 +391,15 @@ static int recoverySelfTest(void) {
         metricWord(&lockedRestore, 0) == lock && metricWord(&lockedRestore, 4) == metricWord(&locked, 4) && metricWord(&lockedRestore, 5) == metricWord(&locked, 5);
     printf("recovery-self-test case=locked-loop-callback passed=%d realRouteWrites=0\n", lockedPassed);
     if (!lockedPassed) ++failures;
+    SRARoute profile = original; profile.aligned.rtm_flags = 0x10200045;
+    uint32_t profilePipe = 49152;
+    memcpy((unsigned char *)&profile.aligned.rtm_rmx + 4 * sizeof(uint32_t), &profilePipe, sizeof(profilePipe));
+    memcpy((unsigned char *)&profile.aligned.rtm_rmx + 5 * sizeof(uint32_t), &profilePipe, sizeof(profilePipe));
+    bool profilePassed = experimentalProfile(&profile, 1, false) && !experimentalProfile(&profile, 2, false) && !experimentalProfile(&profile, 1, true);
+    profile.aligned.rtm_flags |= 2; // An indirect route must never qualify.
+    profilePassed = profilePassed && !experimentalProfile(&profile, 1, false);
+    printf("recovery-self-test case=experimental-profile passed=%d realRouteWrites=0\n", profilePassed);
+    if (!profilePassed) ++failures;
     if (lifecycleFixture(address, &original, &plan, false)) ++failures;
     if (lifecycleFixture(address, &original, &plan, true)) ++failures;
     printf("recovery-self-test failures=%u realRouteWrites=0\n", failures);
@@ -403,13 +418,16 @@ int main(int argc, const char *argv[]) {
         bool guardianCheck = guardianTimeout || (argc == 2 && !strcmp(argv[1], "--guardian-readonly"));
         if (argc > 2 || (argc == 2 && !apply && !forkCheck && !guardianCheck && strcmp(argv[1], "--preflight"))) return 64;
         struct in_addr address = {0}; unsigned cellularIndex = 0;
+        unsigned cellularAddresses = 0; bool wifiIPv4 = false;
         struct sockaddr_dl loopLink = {0};
         struct ifaddrs *items = NULL;
         if (getifaddrs(&items)) return 1;
         for (struct ifaddrs *p = items; p; p = p->ifa_next) {
             if (!p->ifa_name || !p->ifa_addr || !(p->ifa_flags & IFF_UP)) continue;
             if (!strcmp(p->ifa_name, "lo0") && p->ifa_addr->sa_family == AF_LINK && p->ifa_addr->sa_len <= sizeof(loopLink)) memcpy(&loopLink, p->ifa_addr, p->ifa_addr->sa_len);
+            if (!strcmp(p->ifa_name, "en0") && p->ifa_addr->sa_family == AF_INET) wifiIPv4 = true;
             if (!strncmp(p->ifa_name, "pdp_ip", 6) && p->ifa_addr->sa_family == AF_INET) {
+                ++cellularAddresses;
                 struct in_addr found = ((struct sockaddr_in *)p->ifa_addr)->sin_addr;
                 if (address.s_addr && address.s_addr != found.s_addr) { freeifaddrs(items); fputs("Multiple cellular IPv4 addresses; no change.\n", stderr); return 1; }
                 address = found; cellularIndex = if_nametoindex(p->ifa_name);
@@ -428,6 +446,9 @@ int main(int argc, const char *argv[]) {
         if (!(original.aligned.rtm_flags & RTF_HOST) || original.aligned.rtm_index != cellularIndex || !destination || destination->sin_len < sizeof(*destination) || destination->sin_family != AF_INET || destination->sin_addr.s_addr != address.s_addr) {
             fputs("Unexpected original route; no change.\n", stderr); return 1;
         }
+        bool eligible = experimentalProfile(&original, cellularAddresses, wifiIPv4);
+        printf("experimentEligibility eligible=%d cellularAddresses=%u wifiIPv4=%d routeWrites=0\n", eligible, cellularAddresses, wifiIPv4); fflush(stdout);
+        if (apply && !eligible) { fputs("Experimental baseline outside reviewed profile; no change.\n", stderr); return 78; }
         char host[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &address, host, sizeof(host));
         printf("preflight destination=%s originalIndex=%u temporaryIndex=%u apply=%d\n", host, original.aligned.rtm_index, loopLink.sdl_index, apply); fflush(stdout);
         if (forkCheck) {
