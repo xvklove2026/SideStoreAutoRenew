@@ -43,7 +43,7 @@ static int exchangeRoute(SRARoute *message, SRARoute *reply) {
             continue;
         }
         stage = "validate-reply";
-        if (r->rtm_version != RTM_VERSION || r->rtm_msglen > count || r->rtm_msglen < sizeof(*r)) { errno = EPROTO; break; }
+        if (r->rtm_version != RTM_VERSION || r->rtm_type != h->rtm_type || r->rtm_msglen > count || r->rtm_msglen < sizeof(*r)) { errno = EPROTO; break; }
         if (r->rtm_errno) { errno = r->rtm_errno; break; }
         result = 0; break;
     }
@@ -147,9 +147,13 @@ static int restoreRoute(struct in_addr address, const SRARoute *original) {
     if (sameRoute(&current, original)) return 0;
     SRARoute request = {0}, reply = {0};
     if (buildRestoreRequest(original, &request)) return -1;
-    if (exchangeRoute(&request, &reply)) return -1;
-    if (readRoute(address, &current)) return -1;
-    if (!sameRoute(&current, original)) { errno = EIO; return -1; }
+    int exchangeResult = exchangeRoute(&request, &reply);
+    int exchangeError = exchangeResult ? errno : 0;
+    int readResult = readRoute(address, &current);
+    int readError = readResult ? errno : 0;
+    bool verified = !readResult && sameRoute(&current, original);
+    printf("restore exchangeResult=%d exchangeErrno=%d readResult=%d readErrno=%d verified=%d\n", exchangeResult, exchangeError, readResult, readError, verified); fflush(stdout);
+    if (!verified) { errno = readResult ? readError : EIO; return -1; }
     return 0;
 }
 int main(int argc, const char *argv[]) {
@@ -160,7 +164,8 @@ int main(int argc, const char *argv[]) {
             return 78;
         }
         bool forkCheck = argc == 2 && !strcmp(argv[1], "--fork-readonly");
-        if (argc > 1 && !apply && !forkCheck && strcmp(argv[1], "--preflight")) return 64;
+        bool guardianCheck = argc == 2 && !strcmp(argv[1], "--guardian-readonly");
+        if (argc > 2 || (argc == 2 && !apply && !forkCheck && !guardianCheck && strcmp(argv[1], "--preflight"))) return 64;
         struct in_addr address = {0}; unsigned cellularIndex = 0;
         struct sockaddr_dl loopLink = {0};
         struct ifaddrs *items = NULL;
@@ -198,16 +203,17 @@ int main(int argc, const char *argv[]) {
             if (!child) {
                 SRARoute childRoute = {0};
                 int rc = readRoute(address, &childRoute), saved = rc ? errno : 0;
-                printf("fork-readonly childPid=%d parentPid=%d queryResult=%d queryErrno=%d sameRoute=%d\n", getpid(), getppid(), rc, saved, !rc && sameRoute(&original, &childRoute));
-                fflush(stdout); _exit(rc ? 1 : 0);
+                bool matches = !rc && sameRoute(&original, &childRoute);
+                printf("fork-readonly childPid=%d parentPid=%d queryResult=%d queryErrno=%d sameRoute=%d\n", getpid(), getppid(), rc, saved, matches);
+                fflush(stdout); _exit(matches ? 0 : 1);
             }
             int status = 0;
             if (waitpid(child, &status, 0) < 0) return 1;
             printf("fork-readonly expectedChildPid=%d exit=%d\n", child, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
             return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
         }
-        if (!apply) return 0;
-        if (geteuid()) { fputs("Root required for explicitly requested temporary change.\n", stderr); return 77; }
+        if (!apply && !guardianCheck) return 0;
+        if (apply && geteuid()) { fputs("Root required for explicitly requested temporary change.\n", stderr); return 77; }
         SRARoute change = {0};
         change.aligned.rtm_msglen = sizeof(struct rt_msghdr);
         change.aligned.rtm_version = RTM_VERSION; change.aligned.rtm_type = SRA_RTM_CHANGE;
@@ -233,31 +239,38 @@ int main(int argc, const char *argv[]) {
             if (!mutation && !sameRoute(&check, &original)) {
                 mutationStage = "baseline-mismatch"; mutation = -1; mutationError = ESTALE;
             }
-            if (!mutation) {
+            if (!mutation && apply) {
                 mutationStage = "change-exchange";
                 mutation = exchangeRoute(&change, &reply); mutationError = mutation ? errno : 0;
             }
             int readyState = 0;
             if (!mutation) {
-                mutationStage = "change-readback";
+                mutationStage = guardianCheck ? "readonly-readback" : "change-readback";
                 mutation = readRoute(address, &check); mutationError = mutation ? errno : 0;
-                if (!mutation && check.aligned.rtm_index != loopLink.sdl_index) {
+                if (!mutation && (guardianCheck ? !sameRoute(&check, &original) : check.aligned.rtm_index != loopLink.sdl_index)) {
                     mutation = -1; mutationError = EIO;
                 }
                 readyState = mutation == 0;
             }
             printf("guardian stage=%s result=%d errno=%d ready=%d\n", mutationStage, mutation, mutationError, readyState); fflush(stdout);
             (void)write(ready[1], &readyState, sizeof(readyState)); close(ready[1]);
-            if (readyState) { struct pollfd p = {.fd = done[0], .events = POLLIN | POLLHUP}; (void)poll(&p, 1, 12000); }
-            int restored = restoreRoute(address, &original);
-            printf("guardian mutation=%d restored=%d errno=%d\n", mutation, restored == 0, restored ? errno : 0); fflush(stdout);
-            close(done[0]); _exit(restored ? 2 : 0);
+            if (readyState) (void)waitFD(done[0], POLLIN | POLLHUP, nowMS() + 12000);
+            int restored;
+            if (guardianCheck) {
+                restored = readRoute(address, &check);
+                if (!restored && !sameRoute(&check, &original)) { restored = -1; errno = ESTALE; }
+            } else restored = restoreRoute(address, &original);
+            printf("guardian readonly=%d mutation=%d restored=%d errno=%d\n", guardianCheck, mutation, restored == 0, restored ? errno : 0); fflush(stdout);
+            close(done[0]); _exit(restored ? 2 : mutation ? 1 : 0);
         }
         close(ready[1]); close(done[0]);
         int readyState = 0;
         if (!waitFD(ready[0], POLLIN, nowMS() + 6000) && read(ready[0], &readyState, sizeof(readyState)) == sizeof(readyState) && readyState) {
-            probeSelf(@"temporary-cellular-self", host, NO);
-            probe(@"temporary-cellular-QueryType", host, NULL, NO);
+            if (guardianCheck) { puts("guardian-readonly parent-ready=1 routeWrites=0"); fflush(stdout); }
+            else {
+                probeSelf(@"temporary-cellular-self", host, NO);
+                probe(@"temporary-cellular-QueryType", host, NULL, NO);
+            }
         } else fputs("Temporary route not verified; test skipped.\n", stderr);
         close(ready[0]); close(done[1]);
         int status = 0; if (waitpid(guardian, &status, 0) < 0) return 2;
