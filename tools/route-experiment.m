@@ -87,6 +87,7 @@ static const struct sockaddr *routeAddress(const SRARoute *route, unsigned bit) 
         if (!(route->aligned.rtm_addrs & i)) continue;
         if (offset + 2 > route->aligned.rtm_msglen) return NULL;
         const struct sockaddr *sa = (const void *)(route->bytes + offset);
+        if (sa->sa_len == 1 || (!sa->sa_len && i != 4u && i != 8u)) return NULL;
         size_t size = sa->sa_len ? (sa->sa_len + 3u) & ~3u : 4u;
         if (offset + size > route->aligned.rtm_msglen) return NULL;
         if (i == bit) return sa;
@@ -419,7 +420,9 @@ static int recoverySelfTest(void) {
     malformed.aligned.rtm_msglen = sizeof(struct rt_msghdr);
     bool parserPassed = !sameRoute(&malformed, &malformed) && !baselineAddresses(&malformed, address, 2);
     malformed = original; malformed.bytes[sizeof(struct rt_msghdr)] = 0;
-    parserPassed = parserPassed && !sameRoute(&malformed, &malformed);
+    parserPassed = parserPassed && !sameRoute(&malformed, &malformed) && !routeAddress(&malformed, SRA_RTA_IFA);
+    malformed = original; malformed.bytes[sizeof(struct rt_msghdr)] = 1;
+    parserPassed = parserPassed && !routeAddress(&malformed, SRA_RTA_IFA);
     malformed = original; malformed.aligned.rtm_msglen = sizeof(malformed.bytes) + 1;
     parserPassed = parserPassed && !routeAddress(&malformed, RTA_DST);
     printf("recovery-self-test case=malformed-route passed=%d realRouteWrites=0\n", parserPassed);
@@ -535,6 +538,18 @@ int main(int argc, const char *argv[]) {
             int mutationError = mutation ? errno : 0;
             if (!mutation && !sameRoute(&check, &original)) {
                 mutationStage = "baseline-mismatch"; mutation = -1; mutationError = ESTALE;
+            }
+            if (!mutation) {
+                // The recovery model also depends on lo0's identity and metrics.
+                // Re-read it in the owning process before any possible write.
+                mutationStage = "loopback-baseline-read";
+                SRARoute freshLoop = {0};
+                mutation = readRoute(loopDestination, &freshLoop);
+                mutationError = mutation ? errno : 0;
+                if (!mutation && !sameRoute(&freshLoop, &loopSnapshot)) {
+                    mutationStage = "loopback-baseline-mismatch";
+                    mutation = -1; mutationError = ESTALE;
+                }
             }
             if (!mutation && apply) {
                 mutationStage = "change-exchange";
