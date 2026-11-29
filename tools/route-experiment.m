@@ -16,35 +16,49 @@
 
 typedef union { struct rt_msghdr aligned; unsigned char bytes[8192]; } SRARoute;
 static int sequence;
+static int appendAddress(SRARoute *route, unsigned bit, const struct sockaddr *address);
 static int exchangeRoute(SRARoute *message, SRARoute *reply) {
     int fd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
-    if (fd < 0) return -1;
+    if (fd < 0) { fprintf(stderr, "route-failure type=%u stage=socket pid=%d errno=%d\n", message->aligned.rtm_type, getpid(), errno); return -1; }
     struct rt_msghdr *h = &message->aligned;
     h->rtm_pid = getpid(); h->rtm_seq = ++sequence;
     h->rtm_errno = 0;
     int result = -1;
-    if (write(fd, message->bytes, h->rtm_msglen) != h->rtm_msglen) goto end;
+    const char *stage = "write";
+    unsigned unmatched = 0;
+    ssize_t written = write(fd, message->bytes, h->rtm_msglen);
+    if (written != h->rtm_msglen) { if (written >= 0) errno = EIO; goto end; }
+    stage = "wait-reply";
     int64_t deadline = nowMS() + 1500;
     while (waitFD(fd, POLLIN, deadline) == 0) {
         ssize_t count = read(fd, reply->bytes, sizeof(reply->bytes));
         if (count < (ssize_t)sizeof(struct rt_msghdr)) { errno = EPROTO; break; }
         struct rt_msghdr *r = &reply->aligned;
-        if (r->rtm_pid != getpid() || r->rtm_seq != sequence) continue;
+        if (r->rtm_pid != h->rtm_pid || r->rtm_seq != h->rtm_seq) {
+            if (unmatched++ < 8) fprintf(stderr, "route-unmatched type=%u pid=%d expectedPid=%d seq=%d expectedSeq=%d\n", r->rtm_type, r->rtm_pid, h->rtm_pid, r->rtm_seq, h->rtm_seq);
+            continue;
+        }
+        stage = "validate-reply";
         if (r->rtm_version != RTM_VERSION || r->rtm_msglen > count || r->rtm_msglen < sizeof(*r)) { errno = EPROTO; break; }
         if (r->rtm_errno) { errno = r->rtm_errno; break; }
         result = 0; break;
     }
 end:;
-    int saved = errno; close(fd); errno = saved; return result;
+    int saved = result ? errno : 0;
+    if (result) fprintf(stderr, "route-failure type=%u stage=%s pid=%d seq=%d unmatched=%u errno=%d\n", h->rtm_type, stage, h->rtm_pid, h->rtm_seq, unmatched, saved);
+    close(fd); errno = saved; return result;
 }
 static int readRoute(struct in_addr address, SRARoute *reply) {
     SRARoute request = {0};
-    request.aligned.rtm_msglen = sizeof(struct rt_msghdr) + sizeof(struct sockaddr_in);
+    request.aligned.rtm_msglen = sizeof(struct rt_msghdr);
     request.aligned.rtm_version = RTM_VERSION;
     request.aligned.rtm_type = RTM_GET;
-    request.aligned.rtm_addrs = RTA_DST;
     struct sockaddr_in destination = { .sin_len = sizeof(destination), .sin_family = AF_INET, .sin_addr = address };
-    memcpy(request.bytes + sizeof(struct rt_msghdr), &destination, sizeof(destination));
+    struct sockaddr_dl ifp = { .sdl_len = (uint8_t)offsetof(struct sockaddr_dl, sdl_data), .sdl_family = AF_LINK };
+    struct sockaddr_in ifa = { .sin_len = sizeof(ifa), .sin_family = AF_INET };
+    if (appendAddress(&request, RTA_DST, (const struct sockaddr *)&destination) ||
+        appendAddress(&request, SRA_RTA_IFP, (const struct sockaddr *)&ifp) ||
+        appendAddress(&request, SRA_RTA_IFA, (const struct sockaddr *)&ifa)) return -1;
     return exchangeRoute(&request, reply);
 }
 static const struct sockaddr *routeAddress(const SRARoute *route, unsigned bit) {
@@ -107,7 +121,8 @@ int main(int argc, const char *argv[]) {
             fputs("Mutation disabled pending route message and guardian review; use --preflight.\n", stderr);
             return 78;
         }
-        if (argc > 1 && !apply && strcmp(argv[1], "--preflight")) return 64;
+        bool forkCheck = argc == 2 && !strcmp(argv[1], "--fork-readonly");
+        if (argc > 1 && !apply && !forkCheck && strcmp(argv[1], "--preflight")) return 64;
         struct in_addr address = {0}; unsigned cellularIndex = 0;
         struct sockaddr_dl loopLink = {0};
         struct ifaddrs *items = NULL;
@@ -132,6 +147,23 @@ int main(int argc, const char *argv[]) {
         }
         char host[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &address, host, sizeof(host));
         printf("preflight destination=%s originalIndex=%u temporaryIndex=%u apply=%d\n", host, original.aligned.rtm_index, loopLink.sdl_index, apply); fflush(stdout);
+        if (forkCheck) {
+            pid_t (*forkFunction)(void) = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "fork");
+            if (!forkFunction) return 1;
+            fflush(NULL);
+            pid_t child = forkFunction();
+            if (child < 0) { perror("fork-readonly"); return 1; }
+            if (!child) {
+                SRARoute childRoute = {0};
+                int rc = readRoute(address, &childRoute), saved = rc ? errno : 0;
+                printf("fork-readonly childPid=%d parentPid=%d queryResult=%d queryErrno=%d sameRoute=%d\n", getpid(), getppid(), rc, saved, !rc && sameRoute(&original, &childRoute));
+                fflush(stdout); _exit(rc ? 1 : 0);
+            }
+            int status = 0;
+            if (waitpid(child, &status, 0) < 0) return 1;
+            printf("fork-readonly expectedChildPid=%d exit=%d\n", child, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        }
         if (!apply) return 0;
         if (geteuid()) { fputs("Root required for explicitly requested temporary change.\n", stderr); return 77; }
         SRARoute change = {0};
