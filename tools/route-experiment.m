@@ -18,7 +18,9 @@ typedef union { struct rt_msghdr aligned; unsigned char bytes[8192]; } SRARoute;
 static int sequence;
 static int appendAddress(SRARoute *route, unsigned bit, const struct sockaddr *address);
 static int exchangeRoute(SRARoute *message, SRARoute *reply) {
-    int fd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+    // XNU emits RTM_CHANGE replies with protocol 0; an AF_INET-only
+    // routing socket can filter them out. Protocol 0 receives every family.
+    int fd = socket(PF_ROUTE, SOCK_RAW, 0);
     if (fd < 0) { fprintf(stderr, "route-failure type=%u stage=socket pid=%d errno=%d\n", message->aligned.rtm_type, getpid(), errno); return -1; }
     struct rt_msghdr *h = &message->aligned;
     h->rtm_pid = getpid(); h->rtm_seq = ++sequence;
