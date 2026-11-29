@@ -141,11 +141,13 @@ static int buildRestoreRequest(const SRARoute *original, SRARoute *output) {
     *output = request;
     return 0;
 }
-static int restoreRoute(struct in_addr address, const SRARoute *original, const SRARoute *temporary, unsigned temporaryIndex) {
+typedef int (*SRAReadRoute)(struct in_addr, SRARoute *);
+typedef int (*SRAExchangeRoute)(SRARoute *, SRARoute *);
+static int restoreRouteWithIO(struct in_addr address, const SRARoute *original, const SRARoute *temporary, unsigned temporaryIndex, SRAReadRoute readFunction, SRAExchangeRoute exchangeFunction) {
     SRARoute current = {0};
     int readResult = -1;
     for (unsigned attempt = 0; attempt < 3; ++attempt) {
-        readResult = readRoute(address, &current);
+        readResult = readFunction(address, &current);
         if (!readResult) break;
     }
     if (readResult) return -1;
@@ -162,17 +164,83 @@ static int restoreRoute(struct in_addr address, const SRARoute *original, const 
     }
     SRARoute request = {0}, reply = {0};
     if (buildRestoreRequest(original, &request)) return -1;
-    int exchangeResult = exchangeRoute(&request, &reply);
+    int exchangeResult = exchangeFunction(&request, &reply);
     int exchangeError = exchangeResult ? errno : 0;
-    readResult = readRoute(address, &current);
+    readResult = readFunction(address, &current);
     int readError = readResult ? errno : 0;
     bool verified = !readResult && sameRoute(&current, original);
     printf("restore exchangeResult=%d exchangeErrno=%d readResult=%d readErrno=%d verified=%d\n", exchangeResult, exchangeError, readResult, readError, verified); fflush(stdout);
     if (!verified) { errno = readResult ? readError : EIO; return -1; }
     return 0;
 }
+static int restoreRoute(struct in_addr address, const SRARoute *original, const SRARoute *temporary, unsigned temporaryIndex) {
+    return restoreRouteWithIO(address, original, temporary, temporaryIndex, readRoute, exchangeRoute);
+}
+static struct {
+    SRARoute before, after, sent;
+    unsigned reads, writes, failReads;
+    bool exchangeFails, finalReadFails;
+} fixture;
+static int fixtureRead(struct in_addr address, SRARoute *reply) {
+    (void)address; ++fixture.reads;
+    if (fixture.reads <= fixture.failReads || (fixture.writes && fixture.finalReadFails)) { errno = ETIMEDOUT; return -1; }
+    *reply = fixture.writes ? fixture.after : fixture.before;
+    return 0;
+}
+static int fixtureExchange(SRARoute *request, SRARoute *reply) {
+    ++fixture.writes; fixture.sent = *request; *reply = *request;
+    if (fixture.exchangeFails) { errno = ETIMEDOUT; return -1; }
+    return 0;
+}
+static int recoverySelfTest(void) {
+    struct in_addr address = { .s_addr = htonl(0xc0000201) };
+    struct sockaddr_in dst = { .sin_len = sizeof(dst), .sin_family = AF_INET, .sin_addr = address };
+    struct sockaddr_dl link = { .sdl_len = 8, .sdl_family = AF_LINK, .sdl_index = 2 };
+    SRARoute original = {0};
+    original.aligned.rtm_msglen = sizeof(struct rt_msghdr);
+    original.aligned.rtm_version = RTM_VERSION;
+    original.aligned.rtm_flags = SRA_RTF_UP | RTF_HOST;
+    original.aligned.rtm_index = 2;
+    uint32_t mtu = 1500;
+    memcpy((unsigned char *)&original.aligned.rtm_rmx + sizeof(uint32_t), &mtu, sizeof(mtu));
+    if (appendAddress(&original, RTA_DST, (void *)&dst) || appendAddress(&original, SRA_RTA_GATEWAY, (void *)&dst) || appendAddress(&original, SRA_RTA_IFP, (void *)&link) || appendAddress(&original, SRA_RTA_IFA, (void *)&dst)) return 1;
+    SRARoute temporary = original; temporary.aligned.rtm_index = 1;
+    struct sockaddr_dl *tempLink = (void *)routeAddress(&temporary, SRA_RTA_IFP);
+    tempLink->sdl_index = 1;
+    const char *names[] = {"already-original", "three-read-failures", "conflict", "restore", "ack-timeout-restored", "ack-timeout-unchanged", "final-read-failure", "retry-then-restore", "zero-mtu", "changed-locks"};
+    unsigned failures = 0;
+    for (unsigned i = 0; i < 10; ++i) {
+        memset(&fixture, 0, sizeof(fixture)); fixture.before = temporary; fixture.after = original;
+        int expectedError = 0; unsigned expectedWrites = 1, expectedReads = 2;
+        if (i == 0) { fixture.before = original; expectedWrites = 0; expectedReads = 1; }
+        if (i == 1) { fixture.failReads = 3; expectedError = ETIMEDOUT; expectedWrites = 0; expectedReads = 3; }
+        if (i == 2) { fixture.before.aligned.rtm_index = 9; expectedError = ESTALE; expectedWrites = 0; expectedReads = 1; }
+        if (i == 4 || i == 5) fixture.exchangeFails = true;
+        if (i == 5) { fixture.after = temporary; expectedError = EIO; }
+        if (i == 6) { fixture.finalReadFails = true; expectedError = ETIMEDOUT; }
+        if (i == 7) { fixture.failReads = 2; expectedReads = 4; }
+        if (i == 8 || i == 9) {
+            uint32_t value = i == 8 ? 0 : 1;
+            memcpy((unsigned char *)&fixture.before.aligned.rtm_rmx + (i == 8 ? sizeof(uint32_t) : 0), &value, sizeof(value));
+            expectedError = ESTALE; expectedWrites = 0; expectedReads = 1;
+        }
+        errno = 0;
+        int rc = restoreRouteWithIO(address, &original, &temporary, 1, fixtureRead, fixtureExchange);
+        int error = rc ? errno : 0;
+        bool passed = (rc == 0) == (expectedError == 0) && error == expectedError && fixture.writes == expectedWrites && fixture.reads == expectedReads;
+        if (fixture.writes) {
+            SRARoute normalized = fixture.sent; normalized.aligned.rtm_index = original.aligned.rtm_index;
+            passed = passed && fixture.sent.aligned.rtm_type == SRA_RTM_CHANGE && sameRoute(&normalized, &original);
+        }
+        printf("recovery-self-test case=%s passed=%d reads=%u mockWrites=%u errno=%d\n", names[i], passed, fixture.reads, fixture.writes, error);
+        if (!passed) ++failures;
+    }
+    printf("recovery-self-test failures=%u realRouteWrites=0\n", failures);
+    return failures ? 1 : 0;
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--recovery-self-test")) return recoverySelfTest();
         bool apply = argc == 2 && !strcmp(argv[1], "--apply-temporary");
         if (apply) {
             fputs("Mutation disabled pending route message and guardian review; use --preflight.\n", stderr);
