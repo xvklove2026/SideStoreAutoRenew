@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #if __has_include(<net/route.h>)
 #include <net/route.h>
 #else
@@ -23,6 +24,18 @@ struct rt_msghdr {
 #define RTF_REJECT 0x8
 #define RTF_BLACKHOLE 0x1000
 _Static_assert(sizeof(struct rt_msghdr) == 92, "Darwin route message ABI");
+#endif
+#ifndef RTA_DST
+#define RTA_DST 1
+#endif
+#ifndef RTA_GATEWAY
+#define RTA_GATEWAY 2
+#endif
+#ifndef RTA_IFP
+#define RTA_IFP 16
+#endif
+#ifndef RTA_IFA
+#define RTA_IFA 32
 #endif
 #include <fcntl.h>
 #include <poll.h>
@@ -274,8 +287,31 @@ static void probeSelf(NSString *label, const char *host, BOOL bindSource) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
 }
+static const struct sockaddr *SRAProbeRouteAddress(const unsigned char *bytes, size_t messageLength, int addrs, unsigned wanted) {
+    size_t offset = sizeof(struct rt_msghdr);
+    for (unsigned bit = 1; bit && bit <= RTA_IFA; bit <<= 1) {
+        if (!(addrs & (int)bit)) continue;
+        if (offset + 2 > messageLength) return NULL;
+        const struct sockaddr *address = (const struct sockaddr *)(bytes + offset);
+        if (address->sa_len == 1 || (!address->sa_len && bit != 4u && bit != 8u)) return NULL;
+        size_t size = address->sa_len ? (address->sa_len + 3u) & ~3u : 4u;
+        if (offset + size > messageLength) return NULL;
+        if (bit == wanted) return address;
+        offset += size;
+    }
+    return NULL;
+}
+
+static NSString *SRAProbeIPv4String(const struct sockaddr *address) {
+    if (!address || address->sa_family != AF_INET || address->sa_len < sizeof(struct sockaddr_in)) return nil;
+    char text[INET_ADDRSTRLEN] = {0};
+    const struct sockaddr_in *value = (const struct sockaddr_in *)address;
+    return inet_ntop(AF_INET, &value->sin_addr, text, sizeof(text)) ? [NSString stringWithUTF8String:text] : nil;
+}
+
 static void probeRoute(NSString *label, const char *host) {
-    NSMutableDictionary *out = [@{@"case":label, @"operation":@"RTM_GET", @"uid":@(getuid())} mutableCopy];
+    NSString *query = host ? [NSString stringWithUTF8String:host] : @"";
+    NSMutableDictionary *out = [@{@"case":label, @"operation":@"RTM_GET", @"uid":@(getuid()), @"query":(query ?: @"")} mutableCopy];
     int fd = -1; NSString *stage = @"route-socket"; int error = 0;
     do {
         fd = socket(PF_ROUTE, SOCK_RAW, AF_INET); if (fd < 0) break;
@@ -291,21 +327,37 @@ static void probeRoute(NSString *label, const char *host) {
         int64_t deadline = nowMS() + 1500; BOOL found = NO;
         while (!found) {
             if (waitFD(fd, POLLIN, deadline)) break;
-            // Union ensures header alignment before interpreting kernel messages.
-            union { struct rt_msghdr alignment; char bytes[8192]; } buffer;
+            union { struct rt_msghdr alignment; unsigned char bytes[8192]; } buffer;
             ssize_t count = read(fd, buffer.bytes, sizeof(buffer.bytes));
             if (count < (ssize_t)sizeof(struct rt_msghdr)) { if (count >= 0) errno = EPROTO; break; }
-            struct rt_msghdr *h = (void *)buffer.bytes;
+            struct rt_msghdr *h = (struct rt_msghdr *)buffer.bytes;
             if (h->rtm_version != RTM_VERSION || h->rtm_pid != getpid() || h->rtm_seq != 1) continue;
-            if (h->rtm_msglen > count || h->rtm_msglen < sizeof(*h)) { errno = EPROTO; break; }
+            if (h->rtm_msglen > (uint16_t)count || h->rtm_msglen < sizeof(*h)) { errno = EPROTO; break; }
             if (h->rtm_errno) { errno = h->rtm_errno; break; }
-            out[@"flags"] = @((unsigned int)h->rtm_flags); out[@"index"] = @(h->rtm_index);
-            out[@"hostRoute"] = @((h->rtm_flags & RTF_HOST) != 0);
+            out[@"flags"] = @((unsigned int)h->rtm_flags); out[@"addrs"] = @((unsigned int)h->rtm_addrs);
+            out[@"index"] = @(h->rtm_index); out[@"hostRoute"] = @((h->rtm_flags & RTF_HOST) != 0);
             out[@"gatewayRoute"] = @((h->rtm_flags & RTF_GATEWAY) != 0);
             out[@"reject"] = @((h->rtm_flags & RTF_REJECT) != 0);
             out[@"blackhole"] = @((h->rtm_flags & RTF_BLACKHOLE) != 0);
-            char name[IF_NAMESIZE];
+            char name[IF_NAMESIZE] = {0};
             if (if_indextoname(h->rtm_index, name)) out[@"interface"] = [NSString stringWithUTF8String:name];
+            const struct sockaddr *destination = SRAProbeRouteAddress(buffer.bytes, h->rtm_msglen, h->rtm_addrs, RTA_DST);
+            const struct sockaddr *gateway = SRAProbeRouteAddress(buffer.bytes, h->rtm_msglen, h->rtm_addrs, RTA_GATEWAY);
+            const struct sockaddr *interfaceAddress = SRAProbeRouteAddress(buffer.bytes, h->rtm_msglen, h->rtm_addrs, RTA_IFA);
+            NSString *destinationText = SRAProbeIPv4String(destination);
+            NSString *gatewayText = SRAProbeIPv4String(gateway);
+            NSString *interfaceAddressText = SRAProbeIPv4String(interfaceAddress);
+            if (destinationText) out[@"destination"] = destinationText;
+            if (gatewayText) out[@"gateway"] = gatewayText;
+            if (interfaceAddressText) out[@"interfaceAddress"] = interfaceAddressText;
+            const struct sockaddr *ifp = SRAProbeRouteAddress(buffer.bytes, h->rtm_msglen, h->rtm_addrs, RTA_IFP);
+            if (ifp && ifp->sa_family == AF_LINK && ifp->sa_len >= 4) {
+                const unsigned char *raw = (const unsigned char *)ifp;
+                unsigned int ifpIndex = (unsigned int)raw[2] | ((unsigned int)raw[3] << 8);
+                out[@"ifpIndex"] = @(ifpIndex);
+                char ifpName[IF_NAMESIZE] = {0};
+                if (if_indextoname(ifpIndex, ifpName)) out[@"ifpInterface"] = [NSString stringWithUTF8String:ifpName];
+            }
             stage = @"complete"; found = YES;
         }
     } while (0);
@@ -317,6 +369,10 @@ static void probeRoute(NSString *label, const char *host) {
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 3 && !strcmp(argv[1], "--route-target")) {
+            probeRoute(@"target-route", argv[2]);
+            return 0;
+        }
         if (argc > 1 && !strcmp(argv[1], "--routes")) {
             probeRoute(@"loopback-route", "127.0.0.1");
             struct ifaddrs *items = NULL;
