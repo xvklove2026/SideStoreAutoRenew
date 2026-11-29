@@ -7,6 +7,8 @@
 #import "SRARelay.h"
 #import "SRACellular.h"
 
+// Isolated transport comparison: keep path classification, preserve SideStore's own VPN configuration.
+static const BOOL SRANativeTransportTrial = YES;
 static int SRARequestToken, SRAStatusToken, SRADiagnosticToken, SRAPhaseToken;
 static void SRAPublishPhase(SRARefreshPhase phase, NSInteger code) {
     uint64_t value = ((uint64_t)(uint32_t)(int32_t)code << 32) | phase;
@@ -185,7 +187,7 @@ static void SRAStartRequest(NSDate *slot) {
             SRAWrite(@"lastStatus", @(SRAStatusLocked));
         return;
     }
-    SRAStartRelayServer();
+    if (!SRANativeTransportTrial) SRAStartRelayServer();
     uint64_t request = (uint64_t)(NSDate.date.timeIntervalSince1970 * 1000);
     SRAStarted = NSDate.date;
     SRAWrite(@"lastStatus", @(SRAStatusRequested));
@@ -235,7 +237,11 @@ __attribute__((constructor)) static void SRAInitialize(void) {
     if (SRAIsSideStoreProcess()) {
         // Classify paths before launch-time connection configuration is read.
         SRAInstallCellularClient();
-        SRAInstallDirectConnection();
+        if (!SRANativeTransportTrial) SRAInstallDirectConnection();
+        else os_log(SRALog(), "NativeTransportTrial useLocalVPN=%d remoteConfigured=%d build=%{public}s",
+                    [NSUserDefaults.standardUserDefaults boolForKey:@"useLocalVPN"],
+                    [NSUserDefaults.standardUserDefaults stringForKey:@"RemoteServerIp"].length > 0,
+                    APELIN_BUILD_ID);
     }
     os_log(SRALog(), "ApelinLoaded %{public}s", APELIN_BUILD_ID);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -245,7 +251,7 @@ __attribute__((constructor)) static void SRAInitialize(void) {
         notify_register_check(SRA_DIAGNOSTIC, &SRADiagnosticToken);
         notify_register_check(SRA_PHASE, &SRAPhaseToken);
         if (springboard) {
-            SRAStartRelayServer();
+            if (!SRANativeTransportTrial) SRAStartRelayServer();
             static int phaseListener;
             notify_register_dispatch(SRA_PHASE, &phaseListener, dispatch_get_main_queue(), ^(int token) {
                 uint64_t phase = 0; notify_get_state(SRAPhaseToken, &phase);
