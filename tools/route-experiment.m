@@ -13,6 +13,8 @@
 #define SRA_RTA_IFA 32
 #define SRA_RTF_UP 1
 #define SRA_RTF_STATIC 0x800
+#define SRA_RTF_IFSCOPE 0x1000000
+#define SRA_RTV_MTU 0x1
 
 typedef union { struct rt_msghdr aligned; unsigned char bytes[8192]; } SRARoute;
 static int sequence;
@@ -76,16 +78,25 @@ static const struct sockaddr *routeAddress(const SRARoute *route, unsigned bit) 
     }
     return NULL;
 }
+// The SDK fallback stores rt_metrics as 14 ABI words; use memcpy for
+// compatibility with both that fallback and the public named-field struct.
+static uint32_t metricWord(const SRARoute *route, unsigned index) {
+    uint32_t value = 0;
+    if (index < sizeof(route->aligned.rtm_rmx) / sizeof(value))
+        memcpy(&value, (const unsigned char *)&route->aligned.rtm_rmx + index * sizeof(value), sizeof(value));
+    return value;
+}
 static void printRouteShape(const SRARoute *route) {
     printf("routeShape flags=0x%x addrs=0x%x index=%u msglen=%u", (unsigned)route->aligned.rtm_flags, (unsigned)route->aligned.rtm_addrs, (unsigned)route->aligned.rtm_index, (unsigned)route->aligned.rtm_msglen);
     for (unsigned bit = 1; bit <= SRA_RTA_IFA; bit <<= 1) {
         const struct sockaddr *sa = routeAddress(route, bit);
         if (sa) printf(" addr%u_family=%u_len=%u", bit, (unsigned)sa->sa_family, (unsigned)sa->sa_len);
     }
-    putchar('\n'); fflush(stdout);
+    printf(" mtu=%u metricLocks=0x%x\n", metricWord(route, 1), metricWord(route, 0)); fflush(stdout);
 }
 static bool sameRoute(const SRARoute *a, const SRARoute *b) {
-    // Ignore volatile use/ref counters; verify interface, flags and all addressing.
+    // Ignore volatile counters, but include the interface-dependent MTU.
+    if (metricWord(a, 0) != metricWord(b, 0) || metricWord(a, 1) != metricWord(b, 1)) return false;
     const unsigned mask = ~(unsigned)0x40; // RTF_DONE is a reply status.
     if (a->aligned.rtm_index != b->aligned.rtm_index ||
         ((unsigned)a->aligned.rtm_flags & mask) != ((unsigned)b->aligned.rtm_flags & mask)) return false;
@@ -104,13 +115,38 @@ static int appendAddress(SRARoute *route, unsigned bit, const struct sockaddr *a
     route->aligned.rtm_msglen += size; route->aligned.rtm_addrs |= bit;
     return 0;
 }
+static int buildRestoreRequest(const SRARoute *original, SRARoute *output) {
+    const unsigned required = RTA_DST | SRA_RTA_GATEWAY | SRA_RTA_IFP | SRA_RTA_IFA;
+    if ((original->aligned.rtm_addrs & required) != required ||
+        (original->aligned.rtm_addrs & ~0x3f) || !metricWord(original, 1)) {
+        errno = EINVAL; return -1;
+    }
+    SRARoute request = {0};
+    request.aligned.rtm_msglen = sizeof(struct rt_msghdr);
+    request.aligned.rtm_version = RTM_VERSION;
+    request.aligned.rtm_type = SRA_RTM_CHANGE;
+    request.aligned.rtm_index = (original->aligned.rtm_flags & SRA_RTF_IFSCOPE) ? original->aligned.rtm_index : 0;
+    request.aligned.rtm_flags = original->aligned.rtm_flags & ~0x40; // no reply-only RTF_DONE
+    request.aligned.rtm_inits = SRA_RTV_MTU; // Restore only the metric affected by interface switching.
+    uint32_t locks = metricWord(original, 0), mtu = metricWord(original, 1);
+    memcpy(&request.aligned.rtm_rmx, &locks, sizeof(locks));
+    memcpy((unsigned char *)&request.aligned.rtm_rmx + sizeof(locks), &mtu, sizeof(mtu));
+    for (unsigned bit = 1; bit <= SRA_RTA_IFA; bit <<= 1) {
+        const struct sockaddr *sa = routeAddress(original, bit);
+        if (sa && appendAddress(&request, bit, sa)) return -1;
+    }
+    SRARoute normalized = request;
+    normalized.aligned.rtm_index = original->aligned.rtm_index;
+    if (!sameRoute(original, &normalized)) { errno = EPROTO; return -1; }
+    *output = request;
+    return 0;
+}
 static int restoreRoute(struct in_addr address, const SRARoute *original) {
     SRARoute current = {0};
     if (readRoute(address, &current)) return -1;
     if (sameRoute(&current, original)) return 0;
-    SRARoute request = *original, reply = {0};
-    request.aligned.rtm_type = SRA_RTM_CHANGE;
-    request.aligned.rtm_inits = 0;
+    SRARoute request = {0}, reply = {0};
+    if (buildRestoreRequest(original, &request)) return -1;
     if (exchangeRoute(&request, &reply)) return -1;
     if (readRoute(address, &current)) return -1;
     if (!sameRoute(&current, original)) { errno = EIO; return -1; }
@@ -143,6 +179,10 @@ int main(int argc, const char *argv[]) {
         SRARoute original = {0};
         if (readRoute(address, &original)) { perror("preflight route"); return 1; }
         printRouteShape(&original);
+        SRARoute restorePlan = {0};
+        if (buildRestoreRequest(&original, &restorePlan)) { perror("restore-plan"); return 1; }
+        printf("restorePlan sent=0 inits=0x%x\n", restorePlan.aligned.rtm_inits);
+        printRouteShape(&restorePlan);
         const struct sockaddr_in *destination = (const void *)routeAddress(&original, RTA_DST);
         if (!(original.aligned.rtm_flags & RTF_HOST) || original.aligned.rtm_index != cellularIndex || !destination || destination->sin_len < sizeof(*destination) || destination->sin_family != AF_INET || destination->sin_addr.s_addr != address.s_addr) {
             fputs("Unexpected original route; no change.\n", stderr); return 1;
@@ -171,8 +211,8 @@ int main(int argc, const char *argv[]) {
         SRARoute change = {0};
         change.aligned.rtm_msglen = sizeof(struct rt_msghdr);
         change.aligned.rtm_version = RTM_VERSION; change.aligned.rtm_type = SRA_RTM_CHANGE;
-        change.aligned.rtm_index = loopLink.sdl_index;
-        change.aligned.rtm_flags = SRA_RTF_UP | RTF_HOST | SRA_RTF_STATIC;
+        change.aligned.rtm_index = 0;
+        change.aligned.rtm_flags = original.aligned.rtm_flags & ~0x40;
         struct sockaddr_in source = { .sin_len = sizeof(source), .sin_family = AF_INET, .sin_addr = address };
         if (appendAddress(&change, RTA_DST, (const void *)destination) || appendAddress(&change, SRA_RTA_GATEWAY, (const void *)&loopLink) || appendAddress(&change, SRA_RTA_IFP, (const void *)&loopLink) || appendAddress(&change, SRA_RTA_IFA, (const void *)&source)) return 1;
         // Child owns mutation and restoration. It never calls Foundation after fork.
@@ -187,11 +227,26 @@ int main(int argc, const char *argv[]) {
             signal(SIGPIPE, SIG_IGN); signal(SIGINT, SIG_IGN); signal(SIGTERM, SIG_IGN);
             close(ready[0]); close(done[1]);
             SRARoute check = {0}, reply = {0};
+            const char *mutationStage = "initial-read";
             int mutation = readRoute(address, &check);
-            if (!mutation && !sameRoute(&check, &original)) mutation = -1;
-            if (!mutation) mutation = exchangeRoute(&change, &reply);
+            int mutationError = mutation ? errno : 0;
+            if (!mutation && !sameRoute(&check, &original)) {
+                mutationStage = "baseline-mismatch"; mutation = -1; mutationError = ESTALE;
+            }
+            if (!mutation) {
+                mutationStage = "change-exchange";
+                mutation = exchangeRoute(&change, &reply); mutationError = mutation ? errno : 0;
+            }
             int readyState = 0;
-            if (!mutation && !readRoute(address, &check) && check.aligned.rtm_index == loopLink.sdl_index) readyState = 1;
+            if (!mutation) {
+                mutationStage = "change-readback";
+                mutation = readRoute(address, &check); mutationError = mutation ? errno : 0;
+                if (!mutation && check.aligned.rtm_index != loopLink.sdl_index) {
+                    mutation = -1; mutationError = EIO;
+                }
+                readyState = mutation == 0;
+            }
+            printf("guardian stage=%s result=%d errno=%d ready=%d\n", mutationStage, mutation, mutationError, readyState); fflush(stdout);
             (void)write(ready[1], &readyState, sizeof(readyState)); close(ready[1]);
             if (readyState) { struct pollfd p = {.fd = done[0], .events = POLLIN | POLLHUP}; (void)poll(&p, 1, 12000); }
             int restored = restoreRoute(address, &original);
