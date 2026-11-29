@@ -1,0 +1,28 @@
+name: Build temporary route experiment
+on:
+  push:
+    branches: [main]
+    paths: ['tools/route-experiment.m', '.github/workflows/route-experiment.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build and sign experimental helper
+        run: |
+          set -euo pipefail
+          brew install ldid
+          mkdir -p route-output
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -Wall -Wextra -Werror -framework Foundation tools/route-experiment.m -o route-output/route-experiment
+          ldid -Stools/Probe.entitlements route-output/route-experiment
+          (cd route-output && shasum -a 256 route-experiment > route-experiment.sha256)
+      - name: Publish experimental helper
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "route-$GITHUB_SHA-$GITHUB_RUN_ATTEMPT" route-output/route-experiment route-output/route-experiment.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Temporary route experiment" --notes "Experimental helper, runtime unverified. Default/--preflight reads only. Explicit --apply-temporary as root changes one local cellular IPv4 host route to lo0, runs bounded self-TCP and QueryType tests, then restores the saved route. A separate child process owns mutation and timeout restoration. Does not change default routes, pairing or system services. Review before use; automatic recovery is not guaranteed if both processes or the device fail." --prerelease

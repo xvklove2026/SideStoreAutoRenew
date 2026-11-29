@@ -1,0 +1,166 @@
+// Reuse the signed diagnostic's Darwin ABI, bounded TCP tests and QueryType probe.
+#define main SRAExistingProbeMain
+#include "lockdown-probe.m"
+#undef main
+#include <net/if_dl.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <dlfcn.h>
+
+#define SRA_RTM_CHANGE 3
+#define SRA_RTA_GATEWAY 2
+#define SRA_RTA_IFP 16
+#define SRA_RTA_IFA 32
+#define SRA_RTF_UP 1
+#define SRA_RTF_STATIC 0x800
+
+typedef union { struct rt_msghdr aligned; unsigned char bytes[8192]; } SRARoute;
+static int sequence;
+static int exchangeRoute(SRARoute *message, SRARoute *reply) {
+    int fd = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+    if (fd < 0) return -1;
+    struct rt_msghdr *h = &message->aligned;
+    h->rtm_pid = getpid(); h->rtm_seq = ++sequence;
+    h->rtm_errno = 0;
+    int result = -1;
+    if (write(fd, message->bytes, h->rtm_msglen) != h->rtm_msglen) goto end;
+    int64_t deadline = nowMS() + 1500;
+    while (waitFD(fd, POLLIN, deadline) == 0) {
+        ssize_t count = read(fd, reply->bytes, sizeof(reply->bytes));
+        if (count < (ssize_t)sizeof(struct rt_msghdr)) { errno = EPROTO; break; }
+        struct rt_msghdr *r = &reply->aligned;
+        if (r->rtm_pid != getpid() || r->rtm_seq != sequence) continue;
+        if (r->rtm_version != RTM_VERSION || r->rtm_msglen > count || r->rtm_msglen < sizeof(*r)) { errno = EPROTO; break; }
+        if (r->rtm_errno) { errno = r->rtm_errno; break; }
+        result = 0; break;
+    }
+end:;
+    int saved = errno; close(fd); errno = saved; return result;
+}
+static int readRoute(struct in_addr address, SRARoute *reply) {
+    SRARoute request = {0};
+    request.aligned.rtm_msglen = sizeof(struct rt_msghdr) + sizeof(struct sockaddr_in);
+    request.aligned.rtm_version = RTM_VERSION;
+    request.aligned.rtm_type = RTM_GET;
+    request.aligned.rtm_addrs = RTA_DST;
+    struct sockaddr_in destination = { .sin_len = sizeof(destination), .sin_family = AF_INET, .sin_addr = address };
+    memcpy(request.bytes + sizeof(struct rt_msghdr), &destination, sizeof(destination));
+    return exchangeRoute(&request, reply);
+}
+static const struct sockaddr *routeAddress(const SRARoute *route, unsigned bit) {
+    size_t offset = sizeof(struct rt_msghdr);
+    for (unsigned i = 1; i && i <= bit; i <<= 1) {
+        if (!(route->aligned.rtm_addrs & i)) continue;
+        if (offset + 2 > route->aligned.rtm_msglen) return NULL;
+        const struct sockaddr *sa = (const void *)(route->bytes + offset);
+        size_t size = sa->sa_len ? (sa->sa_len + 3u) & ~3u : 4u;
+        if (offset + size > route->aligned.rtm_msglen) return NULL;
+        if (i == bit) return sa;
+        offset += size;
+    }
+    return NULL;
+}
+static bool sameRoute(const SRARoute *a, const SRARoute *b) {
+    // Ignore volatile use/ref counters; verify interface, flags and all addressing.
+    const unsigned mask = ~(unsigned)0x40; // RTF_DONE is a reply status.
+    if (a->aligned.rtm_index != b->aligned.rtm_index ||
+        ((unsigned)a->aligned.rtm_flags & mask) != ((unsigned)b->aligned.rtm_flags & mask)) return false;
+    for (unsigned bit = 1; bit <= SRA_RTA_IFA; bit <<= 1) {
+        const struct sockaddr *x = routeAddress(a, bit), *y = routeAddress(b, bit);
+        if (!!x != !!y) return false;
+        if (x && (x->sa_len != y->sa_len || memcmp(x, y, x->sa_len))) return false;
+    }
+    return true;
+}
+static int appendAddress(SRARoute *route, unsigned bit, const struct sockaddr *address) {
+    if (!address || address->sa_len < 2) { errno = EINVAL; return -1; }
+    size_t size = (address->sa_len + 3u) & ~3u;
+    if (route->aligned.rtm_msglen + size > sizeof(route->bytes)) { errno = EMSGSIZE; return -1; }
+    memcpy(route->bytes + route->aligned.rtm_msglen, address, address->sa_len);
+    route->aligned.rtm_msglen += size; route->aligned.rtm_addrs |= bit;
+    return 0;
+}
+static int restoreRoute(struct in_addr address, const SRARoute *original) {
+    SRARoute current = {0};
+    if (readRoute(address, &current)) return -1;
+    if (sameRoute(&current, original)) return 0;
+    SRARoute request = *original, reply = {0};
+    request.aligned.rtm_type = SRA_RTM_CHANGE;
+    request.aligned.rtm_inits = 0;
+    if (exchangeRoute(&request, &reply)) return -1;
+    if (readRoute(address, &current)) return -1;
+    if (!sameRoute(&current, original)) { errno = EIO; return -1; }
+    return 0;
+}
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        bool apply = argc == 2 && !strcmp(argv[1], "--apply-temporary");
+        if (argc > 1 && !apply && strcmp(argv[1], "--preflight")) return 64;
+        struct in_addr address = {0}; unsigned cellularIndex = 0;
+        struct sockaddr_dl loopLink = {0};
+        struct ifaddrs *items = NULL;
+        if (getifaddrs(&items)) return 1;
+        for (struct ifaddrs *p = items; p; p = p->ifa_next) {
+            if (!p->ifa_name || !p->ifa_addr || !(p->ifa_flags & IFF_UP)) continue;
+            if (!strcmp(p->ifa_name, "lo0") && p->ifa_addr->sa_family == AF_LINK && p->ifa_addr->sa_len <= sizeof(loopLink)) memcpy(&loopLink, p->ifa_addr, p->ifa_addr->sa_len);
+            if (!strncmp(p->ifa_name, "pdp_ip", 6) && p->ifa_addr->sa_family == AF_INET) {
+                struct in_addr found = ((struct sockaddr_in *)p->ifa_addr)->sin_addr;
+                if (address.s_addr && address.s_addr != found.s_addr) { freeifaddrs(items); fputs("Multiple cellular IPv4 addresses; no change.\n", stderr); return 1; }
+                address = found; cellularIndex = if_nametoindex(p->ifa_name);
+            }
+        }
+        freeifaddrs(items);
+        if (!address.s_addr || !cellularIndex || !loopLink.sdl_len) return 1;
+        SRARoute original = {0};
+        if (readRoute(address, &original)) { perror("preflight route"); return 1; }
+        const struct sockaddr_in *destination = (const void *)routeAddress(&original, RTA_DST);
+        if (!(original.aligned.rtm_flags & RTF_HOST) || original.aligned.rtm_index != cellularIndex || !destination || destination->sin_len < sizeof(*destination) || destination->sin_family != AF_INET || destination->sin_addr.s_addr != address.s_addr) {
+            fputs("Unexpected original route; no change.\n", stderr); return 1;
+        }
+        char host[INET_ADDRSTRLEN]; inet_ntop(AF_INET, &address, host, sizeof(host));
+        printf("preflight destination=%s originalIndex=%u temporaryIndex=%u apply=%d\n", host, original.aligned.rtm_index, loopLink.sdl_index, apply); fflush(stdout);
+        if (!apply) return 0;
+        if (geteuid()) { fputs("Root required for explicitly requested temporary change.\n", stderr); return 77; }
+        SRARoute change = {0};
+        change.aligned.rtm_msglen = sizeof(struct rt_msghdr);
+        change.aligned.rtm_version = RTM_VERSION; change.aligned.rtm_type = SRA_RTM_CHANGE;
+        change.aligned.rtm_index = loopLink.sdl_index;
+        change.aligned.rtm_flags = SRA_RTF_UP | RTF_HOST | SRA_RTF_STATIC;
+        struct sockaddr_in source = { .sin_len = sizeof(source), .sin_family = AF_INET, .sin_addr = address };
+        if (appendAddress(&change, RTA_DST, (const void *)destination) || appendAddress(&change, SRA_RTA_GATEWAY, (const void *)&loopLink) || appendAddress(&change, SRA_RTA_IFP, (const void *)&loopLink) || appendAddress(&change, SRA_RTA_IFA, (const void *)&source)) return 1;
+        // Child owns mutation and restoration. It never calls Foundation after fork.
+        // Parent waits for a verified change, tests briefly, then requests restore.
+        int ready[2], done[2]; if (pipe(ready)) return 1;
+        if (pipe(done)) { close(ready[0]); close(ready[1]); return 1; }
+        pid_t (*spawnGuardian)(void) = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "fork");
+        if (!spawnGuardian) { fputs("No independent guardian support; no change.\n", stderr); return 1; }
+        pid_t guardian = spawnGuardian();
+        if (guardian < 0) return 1;
+        if (guardian == 0) {
+            signal(SIGPIPE, SIG_IGN); signal(SIGINT, SIG_IGN); signal(SIGTERM, SIG_IGN);
+            close(ready[0]); close(done[1]);
+            SRARoute check = {0}, reply = {0};
+            int mutation = readRoute(address, &check);
+            if (!mutation && !sameRoute(&check, &original)) mutation = -1;
+            if (!mutation) mutation = exchangeRoute(&change, &reply);
+            int readyState = 0;
+            if (!mutation && !readRoute(address, &check) && check.aligned.rtm_index == loopLink.sdl_index) readyState = 1;
+            (void)write(ready[1], &readyState, sizeof(readyState)); close(ready[1]);
+            if (readyState) { struct pollfd p = {.fd = done[0], .events = POLLIN | POLLHUP}; (void)poll(&p, 1, 12000); }
+            int restored = restoreRoute(address, &original);
+            printf("guardian mutation=%d restored=%d errno=%d\n", mutation, restored == 0, restored ? errno : 0); fflush(stdout);
+            close(done[0]); _exit(restored ? 2 : 0);
+        }
+        close(ready[1]); close(done[0]);
+        int readyState = 0;
+        if (!waitFD(ready[0], POLLIN, nowMS() + 6000) && read(ready[0], &readyState, sizeof(readyState)) == sizeof(readyState) && readyState) {
+            probeSelf(@"temporary-cellular-self", host, NO);
+            probe(@"temporary-cellular-QueryType", host, NULL, NO);
+        } else fputs("Temporary route not verified; test skipped.\n", stderr);
+        close(ready[0]); close(done[1]);
+        int status = 0; if (waitpid(guardian, &status, 0) < 0) return 2;
+        SRARoute final = {0}; bool restored = !readRoute(address, &final) && sameRoute(&final, &original);
+        printf("parent restoreVerified=%d guardianExit=%d\n", restored, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+        return restored && WIFEXITED(status) && !WEXITSTATUS(status) ? 0 : 2;
+    }
+}
