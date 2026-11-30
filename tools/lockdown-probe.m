@@ -1,6 +1,8 @@
 #import <Foundation/Foundation.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <libproc.h>
+#include <sys/proc_info.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -436,8 +438,82 @@ static int probeRouteScoped(NSString *label, const char *host, const char *scope
 static void probeRoute(NSString *label, const char *host) {
     (void)probeRouteScoped(label, host, NULL);
 }
+// Read-only libproc queries: never duplicate or alter the inspected socket.
+static int probeListener(pid_t pid) {
+    NSMutableDictionary *out = [@{@"case":@"listener-snapshot", @"pid":@(pid), @"uid":@(getuid()),
+        @"port":@62078, @"readOnly":@YES} mutableCopy];
+    NSMutableArray *sockets = [NSMutableArray array];
+    out[@"sockets"] = sockets;
+    errno = 0;
+    int needed = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+    int error = needed > 0 ? 0 : errno;
+    NSString *stage = @"list-fd-size";
+    if (needed > 0 && needed < 1024 * 1024) {
+        size_t capacity = (size_t)needed + 256 * sizeof(struct proc_fdinfo);
+        struct proc_fdinfo *fds = calloc(1, capacity);
+        if (!fds) { error = ENOMEM; }
+        else {
+            errno = 0;
+            int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, (int)capacity);
+            stage = @"list-fds";
+            error = bytes > 0 ? 0 : errno;
+            out[@"listBytes"] = @(bytes);
+            out[@"capacity"] = @(capacity);
+            if (bytes > 0 && bytes < (int)capacity && bytes % sizeof(*fds) == 0) {
+                unsigned queried = 0, failed = 0;
+                NSMutableArray *failures = [NSMutableArray array];
+                for (size_t i = 0; i < (size_t)bytes / sizeof(*fds); ++i) {
+                    if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+                    struct socket_fdinfo info = {0};
+                    errno = 0;
+                    int count = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info));
+                    ++queried;
+                    if (count != sizeof(info)) {
+                        ++failed;
+                        [failures addObject:@{@"fd":@(fds[i].proc_fd), @"bytes":@(count), @"errno":@(errno)}];
+                        continue;
+                    }
+                    struct socket_info *s = &info.psi;
+                    if (s->soi_kind != SOCKINFO_TCP) continue;
+                    struct tcp_sockinfo *tcp = &s->soi_proto.pri_tcp;
+                    struct in_sockinfo *in = &tcp->tcpsi_ini;
+                    if (ntohs((uint16_t)in->insi_lport) != 62078) continue;
+                    char address[INET6_ADDRSTRLEN] = {0};
+                    if (s->soi_family == AF_INET)
+                        inet_ntop(AF_INET, &in->insi_laddr.ina_46.i46a_addr4, address, sizeof(address));
+                    else if (s->soi_family == AF_INET6)
+                        inet_ntop(AF_INET6, &in->insi_laddr.ina_6, address, sizeof(address));
+                    [sockets addObject:@{@"fd":@(fds[i].proc_fd), @"family":@(s->soi_family),
+                        @"address":[NSString stringWithUTF8String:address], @"tcpState":@(tcp->tcpsi_state),
+                        @"options":@((uint16_t)s->soi_options), @"socketState":@((uint16_t)s->soi_state),
+                        @"ipFlags":@(in->insi_flags), @"vflag":@(in->insi_vflag),
+                        @"tcpFlags":@(tcp->tcpsi_flags), @"ipv6Ifindex":@(in->insi_v6.in6_ifindex),
+                        @"queueLength":@(s->soi_qlen), @"incompleteQueue":@(s->soi_incqlen),
+                        @"queueLimit":@(s->soi_qlimit), @"socketError":@(s->soi_error),
+                        @"receiveBytes":@(s->soi_rcv.sbi_cc), @"receiveLimit":@(s->soi_rcv.sbi_hiwat)}];
+                }
+                out[@"queriedSockets"] = @(queried); out[@"failedSockets"] = @(failed);
+                out[@"queryFailures"] = failures;
+                stage = @"complete";
+            } else if (bytes > 0) error = EOVERFLOW;
+            free(fds);
+        }
+    } else if (needed >= 1024 * 1024) error = EOVERFLOW;
+    out[@"stage"] = stage; out[@"errno"] = @(error);
+    out[@"socketInfoSize"] = @(sizeof(struct socket_fdinfo));
+    out[@"limitation"] = @"libproc does not expose IPv4 bound interface or all private policy flags";
+    NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
+    puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
+    return [stage isEqual:@"complete"] && [out[@"failedSockets"] unsignedIntValue] == 0 ? 0 : 1;
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 3 && !strcmp(argv[1], "--listener")) {
+            char *end = NULL; errno = 0;
+            long pid = strtol(argv[2], &end, 10);
+            if (errno || !end || *end || pid < 1 || pid > INT32_MAX) return 2;
+            return probeListener((pid_t)pid);
+        }
         if (argc == 5 && !strcmp(argv[1], "--tunnel-self-test")) {
             probeLockdownBind(argv[2], argv[4]);
             probeBoundTarget(@"tunnel-address-listener", argv[2], argv[4], 2u, argv[3]);
