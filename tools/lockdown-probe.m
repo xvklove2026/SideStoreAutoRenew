@@ -514,18 +514,22 @@ static int probeInterface(const char *name) {
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     NSMutableDictionary *out = [@{@"case":@"interface-policy", @"interface":[NSString stringWithUTF8String:name],
         @"uid":@(getuid()), @"index":@(if_nametoindex(name)), @"readOnly":@YES} mutableCopy];
-    unsigned numbers[] = {142, 206, 159};
-    NSString *keys[] = {@"extended", @"extra", @"type"};
+    unsigned numbers[] = {142, 206, 159, 157};
+    NSString *keys[] = {@"extended", @"extra", @"type", @"delegated"};
     int failed = fd < 0 ? 1 : 0;
     out[@"socketErrno"] = @(fd < 0 ? errno : 0);
-    if (fd >= 0) for (unsigned i = 0; i < 3; ++i) {
+    if (fd >= 0) for (unsigned i = 0; i < sizeof(numbers) / sizeof(numbers[0]); ++i) {
         struct probe_ifreq request = {0}; memcpy(request.name, name, strlen(name));
         unsigned long operation = _IOC(IOC_INOUT, 'i', numbers[i], sizeof(request));
         errno = 0; int result = ioctl(fd, operation, &request); int error = result < 0 ? errno : 0;
         NSMutableDictionary *value = [@{@"result":@(result), @"errno":@(error)} mutableCopy];
         if (!error) {
             if (i == 2) { value[@"type"] = @(request.value.type[0]); value[@"family"] = @(request.value.type[1]); value[@"subfamily"] = @(request.value.type[2]); }
-            else value[@"flags"] = @(request.value.flags);
+            else if (i == 3) {
+                unsigned delegated = request.value.type[0]; value[@"index"] = @(delegated);
+                char delegatedName[IF_NAMESIZE] = {0};
+                if (delegated && if_indextoname(delegated, delegatedName)) value[@"interface"] = [NSString stringWithUTF8String:delegatedName];
+            } else value[@"flags"] = @(request.value.flags);
             if (i == 0) { value[@"restrictedReceive"] = @((request.value.flags & 0x80000) != 0); value[@"expensive"] = @((request.value.flags & 0x4000) != 0); }
         } else failed = 1;
         out[keys[i]] = value;
