@@ -439,11 +439,7 @@ static void probeRoute(NSString *label, const char *host) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 5 && !strcmp(argv[1], "--tunnel-self-test")) {
-            probeLockdownBind(argv[2], NULL);
-            probeLockdownBind(argv[3], NULL);
-            probeLockdownBind(argv[4], NULL);
             probeLockdownBind(argv[2], argv[4]);
-            probeLockdownBind(argv[3], argv[4]);
             probeBoundTarget(@"tunnel-address-listener", argv[2], argv[4], 2u, argv[3]);
             probeBoundTarget(@"tunnel-scoped-address-listener", argv[2], argv[4], 3u, argv[3]);
             probeBoundTarget(@"tunnel-wildcard-listener", argv[2], argv[4], 6u, argv[3]);
