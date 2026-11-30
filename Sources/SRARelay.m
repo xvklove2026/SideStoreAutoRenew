@@ -336,10 +336,11 @@ void SRAStartRelayServer(void) {
 }
 // LocalDevVPN default profile only. This candidate is deliberately limited to
 // its observed peer/interface address pair; never pick the first arbitrary VPN.
+// 62078 is lockdown; 49152-65535 covers a possible dynamic service port.
 static BOOL SRATryNativeVPNConnect(int fd, const struct sockaddr_in *target, int *result) {
     if (![[NSBundle mainBundle].infoDictionary[@"CFBundleExecutable"] isEqualToString:@"SideStore"]) return NO;
     int incomingError = errno;
-    if (target->sin_addr.s_addr != htonl(0x0a070001) || ntohs(target->sin_port) != 62078) return NO;
+    if (target->sin_addr.s_addr != htonl(0x0a070001) || !SRAPortAllowed(ntohs(target->sin_port))) return NO;
     if (![NSUserDefaults.standardUserDefaults boolForKey:@"useLocalVPN"]) {
         errno = incomingError;
         return NO;
