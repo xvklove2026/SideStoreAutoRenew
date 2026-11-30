@@ -44,17 +44,11 @@ BOOL SRAWiFiDirectActive(void) {
 }
 
 extern void MSHookMessageEx(Class cls, SEL selector, IMP replacement, IMP *original);
-static BOOL (*SRAOriginalBool)(id, SEL, NSString *);
 static NSString *(*SRAOriginalString)(id, SEL, NSString *);
 static id (*SRAOriginalObject)(id, SEL, NSString *);
 
 static BOOL SRAOwnDefaults(id receiver) {
     return receiver == NSUserDefaults.standardUserDefaults;
-}
-static BOOL SRAReadBool(id receiver, SEL selector, NSString *key) {
-    if (SRAWiFiDirectEnabled && SRAWiFiEndpointAddress().length && SRAOwnDefaults(receiver) &&
-        [key isEqualToString:@"useLocalVPN"]) return NO;
-    return SRAOriginalBool(receiver, selector, key);
 }
 static NSString *SRAReadString(id receiver, SEL selector, NSString *key) {
     if (SRAWiFiDirectEnabled && SRAOwnDefaults(receiver) && [key isEqualToString:@"RemoteServerIp"]) {
@@ -64,12 +58,9 @@ static NSString *SRAReadString(id receiver, SEL selector, NSString *key) {
     return SRAOriginalString(receiver, selector, key);
 }
 static id SRAReadObject(id receiver, SEL selector, NSString *key) {
-    if (SRAWiFiDirectEnabled && SRAOwnDefaults(receiver)) {
-        if ([key isEqualToString:@"useLocalVPN"] && SRAWiFiEndpointAddress().length) return @NO;
-        if ([key isEqualToString:@"RemoteServerIp"]) {
-            NSString *host = SRAWiFiEndpointAddress();
-            if (host.length) return host;
-        }
+    if (SRAWiFiDirectEnabled && SRAOwnDefaults(receiver) && [key isEqualToString:@"RemoteServerIp"]) {
+        NSString *host = SRAWiFiEndpointAddress();
+        if (host.length) return host;
     }
     return SRAOriginalObject(receiver, selector, key);
 }
@@ -85,11 +76,10 @@ void SRAInstallDirectConnection(void) {
             return;
         }
         SRAInstallRelayClient(SRADirectHost);
-        // Install before SideStore's connection configuration singleton reads its settings.
-        MSHookMessageEx(NSUserDefaults.class, @selector(boolForKey:), (IMP)SRAReadBool, (IMP *)&SRAOriginalBool);
+        // Preserve SideStore's Use Local VPN preference; only redirect its Remote Server endpoint.
         MSHookMessageEx(NSUserDefaults.class, @selector(stringForKey:), (IMP)SRAReadString, (IMP *)&SRAOriginalString);
         MSHookMessageEx(NSUserDefaults.class, @selector(objectForKey:), (IMP)SRAReadObject, (IMP *)&SRAOriginalObject);
-        os_log(SRALog(), "Wi-Fi-only local relay enabled; cellular configuration remains native to SideStore build=%{public}s",
+        os_log(SRALog(), "Wi-Fi relay available; honoring SideStore connection mode preference build=%{public}s",
                APELIN_BUILD_ID);
     });
 }
