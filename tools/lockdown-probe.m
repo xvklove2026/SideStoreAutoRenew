@@ -89,7 +89,7 @@ static NSString *endpoint(int fd, BOOL peer) {
     if (!inet_ntop(AF_INET, &v->sin_addr, text, sizeof(text))) return @"unavailable";
     return [NSString stringWithFormat:@"%s:%u", text, ntohs(v->sin_port)];
 }
-static void probeAddress(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface, int family, unsigned int scope) {
+static void probeAddressOnInterface(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface, int family, unsigned int scope, const char *interfaceName) {
     NSMutableDictionary *result = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
     int fd = -1; NSString *stage = @"socket"; int error = 0;
     do {
@@ -100,13 +100,19 @@ static void probeAddress(NSString *label, const char *destination, const char *s
         if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) break;
         int flags = fcntl(fd, F_GETFL, 0);
         if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK)) break;
-        if (loopbackInterface) {
+        if (loopbackInterface || interfaceName) {
             stage = @"bound-interface";
-            unsigned int index = if_nametoindex("lo0");
+            const char *name = interfaceName ?: "lo0";
+            result[@"requestedInterface"] = [NSString stringWithUTF8String:name];
+            unsigned int index = if_nametoindex(name);
             if (!index) { errno = ENXIO; break; }
             int level = family == AF_INET6 ? IPPROTO_IPV6 : IPPROTO_IP;
             int option = family == AF_INET6 ? IPV6_BOUND_IF : IP_BOUND_IF;
             if (setsockopt(fd, level, option, &index, sizeof(index))) break;
+            unsigned int actualIndex = 0; socklen_t indexLength = sizeof(actualIndex);
+            if (getsockopt(fd, level, option, &actualIndex, &indexLength)) break;
+            result[@"boundIndex"] = @(actualIndex);
+            if (indexLength != sizeof(actualIndex) || actualIndex != index) { errno = EPROTO; break; }
         }
         if (source) {
             stage = @"bind";
@@ -171,6 +177,9 @@ static void probeAddress(NSString *label, const char *destination, const char *s
     if (fd >= 0) close(fd);
     NSData *json = [NSJSONSerialization dataWithJSONObject:result options:NSJSONWritingSortedKeys error:NULL];
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
+}
+static void probeAddress(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface, int family, unsigned int scope) {
+    probeAddressOnInterface(label, destination, source, unixSocket, loopbackInterface, family, scope, NULL);
 }
 static void probeScoped(NSString *label, const char *destination, const char *source, BOOL unixSocket, BOOL loopbackInterface) {
     probeAddress(label, destination, source, unixSocket, loopbackInterface, AF_INET, 0);
@@ -390,6 +399,10 @@ static void probeRoute(NSString *label, const char *host) {
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--query-interface")) {
+            probeAddressOnInterface(@"interface-query-type", argv[2], argc == 5 ? argv[4] : NULL, NO, NO, AF_INET, 0, argv[3]);
+            return 0; // Protocol outcome is reported by stage, errno and queryTypeOK in JSON.
+        }
         if (argc == 4 && !strcmp(argv[1], "--route-scope")) {
             return probeRouteScoped(@"scoped-target-route", argv[2], argv[3]);
         }
