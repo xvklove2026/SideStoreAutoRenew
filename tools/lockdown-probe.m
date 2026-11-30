@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/ioctl.h>
 #include "probe-proc-info.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -505,8 +506,38 @@ static int probeListener(pid_t pid) {
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
     return [stage isEqual:@"complete"] && [out[@"failedSockets"] unsignedIntValue] == 0 ? 0 : 1;
 }
+// Darwin ifreq ABI: IFNAMSIZ name plus a 16-byte union, read-only GET operations.
+struct probe_ifreq { char name[IFNAMSIZ]; union { uint64_t flags; uint32_t type[4]; } value; };
+_Static_assert(sizeof(struct probe_ifreq) == 32, "Darwin ifreq ABI");
+static int probeInterface(const char *name) {
+    if (!name || strlen(name) >= IFNAMSIZ) return 2;
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    NSMutableDictionary *out = [@{@"case":@"interface-policy", @"interface":[NSString stringWithUTF8String:name],
+        @"uid":@(getuid()), @"index":@(if_nametoindex(name)), @"readOnly":@YES} mutableCopy];
+    unsigned numbers[] = {142, 206, 159};
+    NSString *keys[] = {@"extended", @"extra", @"type"};
+    int failed = fd < 0 ? 1 : 0;
+    out[@"socketErrno"] = @(fd < 0 ? errno : 0);
+    if (fd >= 0) for (unsigned i = 0; i < 3; ++i) {
+        struct probe_ifreq request = {0}; memcpy(request.name, name, strlen(name));
+        unsigned long operation = _IOC(IOC_INOUT, 'i', numbers[i], sizeof(request));
+        errno = 0; int result = ioctl(fd, operation, &request); int error = result < 0 ? errno : 0;
+        NSMutableDictionary *value = [@{@"result":@(result), @"errno":@(error)} mutableCopy];
+        if (!error) {
+            if (i == 2) { value[@"type"] = @(request.value.type[0]); value[@"family"] = @(request.value.type[1]); value[@"subfamily"] = @(request.value.type[2]); }
+            else value[@"flags"] = @(request.value.flags);
+            if (i == 0) { value[@"restrictedReceive"] = @((request.value.flags & 0x80000) != 0); value[@"expensive"] = @((request.value.flags & 0x4000) != 0); }
+        } else failed = 1;
+        out[keys[i]] = value;
+    }
+    if (fd >= 0) close(fd);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
+    puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
+    return failed;
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 3 && !strcmp(argv[1], "--interface-policy")) return probeInterface(argv[2]);
         if (argc == 3 && !strcmp(argv[1], "--listener")) {
             char *end = NULL; errno = 0;
             long pid = strtol(argv[2], &end, 10);
