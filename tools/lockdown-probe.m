@@ -187,7 +187,7 @@ static void probeScoped(NSString *label, const char *destination, const char *so
 static void probe(NSString *label, const char *destination, const char *source, BOOL unixSocket) {
     probeScoped(label, destination, source, unixSocket, NO);
 }
-static void probeBoundSelf(NSString *label, const char *address, const char *interfaceName, unsigned int scopeMask) {
+static void probeBoundTarget(NSString *label, const char *address, const char *interfaceName, unsigned int scopeMask, const char *destination) {
     NSMutableDictionary *out = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
     int listener = -1, client = -1, accepted = -1; NSString *stage = @"listen-socket"; int error = 0;
     do {
@@ -202,11 +202,19 @@ static void probeBoundSelf(NSString *label, const char *address, const char *int
             if (setsockopt(listener, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
         }
         if (inet_pton(AF_INET, address, &local.sin_addr) != 1) { errno = EINVAL; break; }
+        out[@"listenerAddress"] = [NSString stringWithUTF8String:address];
+        out[@"destination"] = [NSString stringWithUTF8String:(destination ?: address)];
+        out[@"interface"] = [NSString stringWithUTF8String:interfaceName];
+        out[@"scopeMask"] = @(scopeMask);
+        if (scopeMask & 4u) local.sin_addr.s_addr = htonl(INADDR_ANY);
+        out[@"wildcardListener"] = @((scopeMask & 4u) != 0);
         stage = @"listener-bind";
+        if (fcntl(listener, F_SETFL, O_NONBLOCK)) break;
         if (bind(listener, (struct sockaddr *)&local, sizeof(local)) || listen(listener, 1)) break;
         socklen_t length = sizeof(local);
         if (getsockname(listener, (struct sockaddr *)&local, &length)) break;
         out[@"port"] = @(ntohs(local.sin_port));
+        if (inet_pton(AF_INET, destination ?: address, &local.sin_addr) != 1) { errno = EINVAL; break; }
         client = socket(AF_INET, SOCK_STREAM, 0); if (client < 0) break;
         if (setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one))) break;
         if (scopeMask & 2u) {
@@ -225,6 +233,7 @@ static void probeBoundSelf(NSString *label, const char *address, const char *int
         stage = @"accept";
         if (waitFD(listener, POLLIN, nowMS() + 1500)) break;
         accepted = accept(listener, NULL, NULL); if (accepted < 0) break;
+        if (setsockopt(accepted, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one)) || fcntl(accepted, F_SETFL, O_NONBLOCK)) break;
         out[@"local"] = endpoint(client, NO); out[@"acceptedPeer"] = endpoint(accepted, YES);
         uint8_t sent = 0x53, received = 0; stage = @"client-to-server";
         if (exactIO(client, &sent, 1, YES) || exactIO(accepted, &received, 1, NO)) break;
@@ -239,6 +248,9 @@ static void probeBoundSelf(NSString *label, const char *address, const char *int
     if (accepted >= 0) close(accepted); if (client >= 0) close(client); if (listener >= 0) close(listener);
     NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
+}
+static void probeBoundSelf(NSString *label, const char *address, const char *interfaceName, unsigned int scopeMask) {
+    probeBoundTarget(label, address, interfaceName, scopeMask, NULL);
 }
 static void probeSelf(NSString *label, const char *host, BOOL bindSource) {
     NSMutableDictionary *out = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
@@ -399,6 +411,15 @@ static void probeRoute(NSString *label, const char *host) {
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 5 && !strcmp(argv[1], "--tunnel-self-test")) {
+            probeBoundTarget(@"tunnel-address-listener", argv[2], argv[4], 2u, argv[3]);
+            probeBoundTarget(@"tunnel-scoped-address-listener", argv[2], argv[4], 3u, argv[3]);
+            probeBoundTarget(@"tunnel-wildcard-listener", argv[2], argv[4], 6u, argv[3]);
+            probeBoundTarget(@"tunnel-scoped-wildcard-listener", argv[2], argv[4], 7u, argv[3]);
+            probeBoundSelf(@"tunnel-local-control", argv[2], argv[4], 0u);
+            probeBoundSelf(@"loopback-control", "127.0.0.1", "lo0", 0u);
+            return 0; // Each JSON result reports its own transport outcome.
+        }
         if ((argc == 4 || argc == 5) && !strcmp(argv[1], "--query-interface")) {
             probeAddressOnInterface(@"interface-query-type", argv[2], argc == 5 ? argv[4] : NULL, NO, NO, AF_INET, 0, argv[3]);
             return 0; // Protocol outcome is reported by stage, errno and queryTypeOK in JSON.
