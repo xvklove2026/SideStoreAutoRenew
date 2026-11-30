@@ -2,6 +2,7 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/ioctl.h>
+#include <sys/sysctl.h>
 #include "probe-proc-info.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -539,8 +540,24 @@ static int probeInterface(const char *name) {
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
     return failed;
 }
+static int probePolicy(void) {
+    const char *names[] = {"kern.ipc.sorestrictrecv", "kern.ipc.sorestrictsend"};
+    NSMutableDictionary *out = [@{@"case":@"socket-policy", @"readOnly":@YES, @"uid":@(getuid())} mutableCopy];
+    int failed = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        int value = -1; size_t size = sizeof(value); errno = 0;
+        int result = sysctlbyname(names[i], &value, &size, NULL, 0); int error = result < 0 ? errno : 0;
+        out[[NSString stringWithUTF8String:names[i]]] = @{@"result":@(result), @"errno":@(error), @"size":@(size), @"value":@(value)};
+        if (result < 0 || size != sizeof(value)) failed = 1;
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
+    puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
+    return failed;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--socket-policy")) return probePolicy();
         if (argc == 3 && !strcmp(argv[1], "--interface-policy")) return probeInterface(argv[2]);
         if (argc == 3 && !strcmp(argv[1], "--listener")) {
             char *end = NULL; errno = 0;
