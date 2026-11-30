@@ -1,8 +1,7 @@
 #import <Foundation/Foundation.h>
 #include <sys/socket.h>
 #include <sys/un.h>
-#include <libproc.h>
-#include <sys/proc_info.h>
+#include "probe-proc-info.h"
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <net/if.h>
