@@ -18,7 +18,10 @@ jobs:
           set -euo pipefail
           brew install ldid
           mkdir -p probe-output
-          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror -framework Foundation tools/lockdown-probe.m -o probe-output/lockdown-probe
+          if ! xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -fobjc-arc -Wall -Wextra -Werror -framework Foundation tools/lockdown-probe.m -o probe-output/lockdown-probe 2>probe-output/compile.log; then
+            while IFS= read -r line; do printf '::error::%s\n' "$line"; done <probe-output/compile.log
+            exit 1
+          fi
           plutil -lint tools/Probe.entitlements
           ldid -Stools/Probe.entitlements probe-output/lockdown-probe
           shasum -a 256 probe-output/lockdown-probe > probe-output/lockdown-probe.sha256
