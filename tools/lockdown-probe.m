@@ -309,13 +309,28 @@ static NSString *SRAProbeIPv4String(const struct sockaddr *address) {
     return inet_ntop(AF_INET, &value->sin_addr, text, sizeof(text)) ? [NSString stringWithUTF8String:text] : nil;
 }
 
-static void probeRoute(NSString *label, const char *host) {
+static int probeRouteScoped(NSString *label, const char *host, const char *scope) {
     NSString *query = host ? [NSString stringWithUTF8String:host] : @"";
     NSMutableDictionary *out = [@{@"case":label, @"operation":@"RTM_GET", @"uid":@(getuid()), @"query":(query ?: @"")} mutableCopy];
     int fd = -1; NSString *stage = @"route-socket"; int error = 0;
     do {
+        unsigned int scopeIndex = 0;
+        if (scope) {
+            stage = @"scope-interface";
+            out[@"requestedInterface"] = [NSString stringWithUTF8String:scope];
+            scopeIndex = if_nametoindex(scope);
+            if (!scopeIndex || scopeIndex > UINT16_MAX) { errno = ENXIO; break; }
+            out[@"requestedIndex"] = @(scopeIndex);
+        }
+        stage = @"route-socket";
         fd = socket(PF_ROUTE, SOCK_RAW, AF_INET); if (fd < 0) break;
+        int socketFlags = fcntl(fd, F_GETFL, 0);
+        if (socketFlags < 0 || fcntl(fd, F_SETFL, socketFlags | O_NONBLOCK) < 0) break;
         struct { struct rt_msghdr header; struct sockaddr_in dst; } request = {0};
+        if (scope) {
+            request.header.rtm_flags = 0x1000000; // Darwin RTF_IFSCOPE; query only.
+            request.header.rtm_index = (uint16_t)scopeIndex;
+        }
         request.header.rtm_msglen = sizeof(request);
         request.header.rtm_version = RTM_VERSION; request.header.rtm_type = RTM_GET;
         request.header.rtm_addrs = RTA_DST; request.header.rtm_seq = 1; request.header.rtm_pid = getpid();
@@ -329,9 +344,11 @@ static void probeRoute(NSString *label, const char *host) {
             if (waitFD(fd, POLLIN, deadline)) break;
             union { struct rt_msghdr alignment; unsigned char bytes[8192]; } buffer;
             ssize_t count = read(fd, buffer.bytes, sizeof(buffer.bytes));
+            if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             if (count < (ssize_t)sizeof(struct rt_msghdr)) { if (count >= 0) errno = EPROTO; break; }
             struct rt_msghdr *h = (struct rt_msghdr *)buffer.bytes;
-            if (h->rtm_version != RTM_VERSION || h->rtm_pid != getpid() || h->rtm_seq != 1) continue;
+            if (h->rtm_pid != getpid() || h->rtm_seq != 1) continue;
+            if (h->rtm_version != RTM_VERSION || h->rtm_type != RTM_GET) { errno = EPROTO; break; }
             if (h->rtm_msglen > (uint16_t)count || h->rtm_msglen < sizeof(*h)) { errno = EPROTO; break; }
             if (h->rtm_errno) { errno = h->rtm_errno; break; }
             out[@"flags"] = @((unsigned int)h->rtm_flags); out[@"addrs"] = @((unsigned int)h->rtm_addrs);
@@ -366,12 +383,18 @@ static void probeRoute(NSString *label, const char *host) {
     if (fd >= 0) close(fd);
     NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
     puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
+    return [stage isEqual:@"complete"] ? 0 : 1;
+}
+static void probeRoute(NSString *label, const char *host) {
+    (void)probeRouteScoped(label, host, NULL);
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 4 && !strcmp(argv[1], "--route-scope")) {
+            return probeRouteScoped(@"scoped-target-route", argv[2], argv[3]);
+        }
         if (argc == 3 && !strcmp(argv[1], "--route-target")) {
-            probeRoute(@"target-route", argv[2]);
-            return 0;
+            return probeRouteScoped(@"target-route", argv[2], NULL);
         }
         if (argc > 1 && !strcmp(argv[1], "--routes")) {
             probeRoute(@"loopback-route", "127.0.0.1");
