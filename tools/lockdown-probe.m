@@ -252,6 +252,33 @@ static void probeBoundTarget(NSString *label, const char *address, const char *i
 static void probeBoundSelf(NSString *label, const char *address, const char *interfaceName, unsigned int scopeMask) {
     probeBoundTarget(label, address, interfaceName, scopeMask, NULL);
 }
+static void probeLockdownBind(const char *address, const char *interfaceName) {
+    NSMutableDictionary *out = [@{@"case":@"lockdown-port-bind-probe", @"uid":@(getuid()), @"address":[NSString stringWithUTF8String:address], @"port":@62078} mutableCopy];
+    int fd = -1, error = 0; NSString *stage = @"socket";
+    do {
+        fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) break;
+        if (interfaceName) {
+            stage = @"bound-interface";
+            unsigned int index = if_nametoindex(interfaceName);
+            if (!index) { errno = ENXIO; break; }
+            if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof(index))) break;
+            out[@"interface"] = @(interfaceName);
+            out[@"interfaceIndex"] = @(index);
+        }
+        struct sockaddr_in local = { .sin_len = sizeof(local), .sin_family = AF_INET, .sin_port = htons(62078) };
+        if (inet_pton(AF_INET, address, &local.sin_addr) != 1) { errno = EINVAL; stage = @"address"; break; }
+        stage = @"bind";
+        if (bind(fd, (struct sockaddr *)&local, sizeof(local))) break;
+        out[@"bindAvailable"] = @YES;
+        stage = @"complete";
+    } while (0);
+    if (![stage isEqual:@"complete"]) error = errno;
+    out[@"stage"] = stage; out[@"errno"] = @(error);
+    if (fd >= 0) close(fd);
+    NSData *json = [NSJSONSerialization dataWithJSONObject:out options:NSJSONWritingSortedKeys error:NULL];
+    puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String); fflush(stdout);
+}
 static void probeSelf(NSString *label, const char *host, BOOL bindSource) {
     NSMutableDictionary *out = [@{@"case":label, @"uid":@(getuid())} mutableCopy];
     int listener = -1, client = -1, accepted = -1;
@@ -412,6 +439,11 @@ static void probeRoute(NSString *label, const char *host) {
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc == 5 && !strcmp(argv[1], "--tunnel-self-test")) {
+            probeLockdownBind(argv[2], NULL);
+            probeLockdownBind(argv[3], NULL);
+            probeLockdownBind(argv[4], NULL);
+            probeLockdownBind(argv[2], argv[4]);
+            probeLockdownBind(argv[3], argv[4]);
             probeBoundTarget(@"tunnel-address-listener", argv[2], argv[4], 2u, argv[3]);
             probeBoundTarget(@"tunnel-scoped-address-listener", argv[2], argv[4], 3u, argv[3]);
             probeBoundTarget(@"tunnel-wildcard-listener", argv[2], argv[4], 6u, argv[3]);
