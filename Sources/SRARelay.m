@@ -334,10 +334,65 @@ void SRAStartRelayServer(void) {
     dispatch_once(&once, ^{ setup = dispatch_queue_create("com.xx.autosidestore.relay.setup", DISPATCH_QUEUE_SERIAL); });
     dispatch_async(setup, ^{ @autoreleasepool { SRAConfigureRelayServer(); } });
 }
+// LocalDevVPN default profile only. This candidate is deliberately limited to
+// its observed peer/interface address pair; never pick the first arbitrary VPN.
+static BOOL SRATryNativeVPNConnect(int fd, const struct sockaddr_in *target, int *result) {
+    if (![[NSBundle mainBundle].infoDictionary[@"CFBundleExecutable"] isEqualToString:@"SideStore"]) return NO;
+    int incomingError = errno;
+    if (target->sin_addr.s_addr != htonl(0x0a070001) || ntohs(target->sin_port) != 62078) return NO;
+    if (![NSUserDefaults.standardUserDefaults boolForKey:@"useLocalVPN"]) {
+        errno = incomingError;
+        return NO;
+    }
+    int type = 0;
+    socklen_t size = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) != 0 || type != SOCK_STREAM) {
+        errno = incomingError;
+        return NO;
+    }
+    unsigned bound = 0;
+    size = sizeof(bound);
+    if (getsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &bound, &size) != 0 || bound) {
+        errno = incomingError;
+        return NO; // Preserve an interface explicitly chosen by the caller.
+    }
+    struct ifaddrs *items = NULL;
+    unsigned candidate = 0;
+    BOOL ambiguous = NO;
+    if (getifaddrs(&items) == 0) {
+        for (struct ifaddrs *p = items; p; p = p->ifa_next) {
+            if (!p->ifa_addr || !p->ifa_name || p->ifa_addr->sa_family != AF_INET ||
+                !(p->ifa_flags & IFF_UP) || strncmp(p->ifa_name, "utun", 4) != 0) continue;
+            if (((struct sockaddr_in *)p->ifa_addr)->sin_addr.s_addr != htonl(0x0a070101)) continue;
+            unsigned index = if_nametoindex(p->ifa_name);
+            if (!index) continue;
+            if (candidate && candidate != index) ambiguous = YES;
+            candidate = index;
+        }
+        freeifaddrs(items);
+    }
+    if (!candidate || ambiguous) { errno = incomingError; return NO; }
+    if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &candidate, sizeof(candidate)) != 0) {
+        int failure = errno;
+        SRAConsoleRelay(fd, ntohs(target->sin_port), -1, "vpn-bind-failed", failure);
+        errno = failure;
+        *result = -1;
+        return YES;
+    }
+    errno = incomingError;
+    *result = SRAOriginalConnect(fd, (const struct sockaddr *)target, sizeof(*target));
+    int connectError = errno;
+    SRAConsoleRelay(fd, ntohs(target->sin_port), -1, "vpn-bound-connect", *result < 0 ? connectError : 0);
+    errno = connectError;
+    return YES;
+}
+
 static int SRARelayConnect(int fd, const struct sockaddr *address, socklen_t length) {
     if (!address || length < sizeof(struct sockaddr_in) || address->sa_family != AF_INET) return SRAOriginalConnect(fd, address, length);
     const struct sockaddr_in *target = (const struct sockaddr_in *)address;
     if (!SRAPortAllowed(ntohs(target->sin_port))) return SRAOriginalConnect(fd, address, length);
+    int nativeResult = -1;
+    if (SRATryNativeVPNConnect(fd, target, &nativeResult)) return nativeResult;
     int incomingError = errno;
     NSString *currentHost = SRACurrentDeviceHost();
     struct in_addr currentAddress = {0};

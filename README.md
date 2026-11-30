@@ -16,6 +16,8 @@
 
 ## 当前状态
 
+0.3.9~inapp1 本地候选针对原生 Local VPN 端点探测：当用户选择 `useLocalVPN`、目标严格为 `10.7.0.1:62078`、且存在唯一 `utun` 地址 `10.7.1.1` 时，在SideStore进程内设置 `IP_BOUND_IF` 后再调用原始 `connect`；Remote Server、其他端口、显式已有接口绑定和Wi-Fi中继路径保持原样。当前尚未构建、推送或安装。待云构建后验证Local VPN冷启动端点发现、Minimuxer心跳、Wi-Fi Remote Server回归和失败时不误改普通连接。独立接口绑定探针已在当前设备收到297字节QueryType回复，但不等于应用内续签成功。
+
 0.3.8~inapp1 本地候选修复连接模式选择：移除把 `useLocalVPN` 强制读为 `false` 的 bool/object getter hook，保留 `RemoteServerIp` 的 Wi-Fi 端点覆盖和 relay client。SideStore 应按自身保存值选择 Local VPN 或 Remote Server；当前尚未构建、推送或安装。待云构建后在 Wi-Fi+LocalDevVPN 下验证冷启动保持 Local VPN、端点发现、Minimuxer心跳与配对；再分别验证 Wi-Fi Remote Server 回归和纯蜂窝行为。不得把独立 QueryType 成功或健康页单次Ready当作实际续签成功。
 
 0.3.4 诊断版：仅增加 Wi-Fi 分类 hook 的观测，不增加新的网络伪装接口。SideStore 控制台输出 `[SRA wifi]`：`state=1` 表示符号缺失，`state=2` 表示没有取得原函数 trampoline，`state=3` 表示取得 trampoline（不单独证明实际命中）。`queries` 统计实际进入 hook 的查询，`overrides` 统计返回值被改变的查询；详细日志同时列出 type、rawWiFi、rawCellular、original、returned。启动后第 8、20、45 秒各输出一次摘要，即使查询数为零；日志同时写入 unified log 和 stderr，详细输出限量，不含地址、请求正文或配对数据。保持 SideStore 前台至少 45 秒后导出控制台日志，查找 `[SRA wifi]`。分类、Wi-Fi 回归、Minimuxer 和真实签名续期仍需设备测试。
