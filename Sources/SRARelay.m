@@ -490,6 +490,15 @@ static int SRARelayConnect(int fd, const struct sockaddr *address, socklen_t len
     if (error) { errno = error; return -1; }
     return 0;
 }
+static dispatch_once_t SRAConnectHookOnce;
+void SRAInstallNativeVPNConnectHook(void) {
+    dispatch_once(&SRAConnectHookOnce, ^{
+        void *symbol = dlsym(RTLD_DEFAULT, "connect");
+        if (symbol) MSHookFunction(symbol, (void *)SRARelayConnect, (void **)&SRAOriginalConnect);
+        os_log(SRALog(), "Native VPN connect hook %s build=%{public}s",
+               SRAOriginalConnect ? "ready" : "unavailable", APELIN_BUILD_ID);
+    });
+}
 void SRAInstallRelayClient(NSString *host) {
     struct in_addr address;
     if (inet_pton(AF_INET, host.UTF8String, &address) != 1) return;
@@ -511,8 +520,7 @@ void SRAInstallRelayClient(NSString *host) {
     SRA_INSTALL_IO("sendmsg", SRASendmsg, SRAOriginalSendmsg);
     SRA_INSTALL_IO("close", SRAClose, SRAOriginalClose);
 #undef SRA_INSTALL_IO
-    void *symbol = dlsym(RTLD_DEFAULT, "connect");
-    if (symbol) MSHookFunction(symbol, (void *)SRARelayConnect, (void **)&SRAOriginalConnect);
+    SRAInstallNativeVPNConnectHook();
     // The host starts capturing stderr after constructors have completed.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         SRAConsoleRelay(-1, 0, -1, SRAOriginalConnect ? "hook-ready" : "hook-unavailable", SRAOriginalConnect ? 0 : ENOSYS);
