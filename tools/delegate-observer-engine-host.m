@@ -37,7 +37,9 @@ static void TestEvent(unsigned ticket, BOOL returning, const char *kind) {
 }
 static SRADelegateOriginal baseOriginal;
 static SRADelegateInstallation installation;
-static SRADelegateInstallation failedInstallation;
+static SRADelegateInstallation failedInstallations[3];
+static Class failureClasses[3];
+static unsigned failureMode;
 static SRADelegateEngine realEngine;
 static id testHost;
 static SRADelegateObserver state;
@@ -64,7 +66,8 @@ static void MissingResultEngine(Class cls,SEL sel,IMP replacement,IMP *result) {
     missingEngineCalls++;
     IMP ignored=NULL;
     realEngine(cls,sel,replacement,&ignored);
-    *result=NULL;
+    if(failureMode==2) @throw [NSException exceptionWithName:@"SRAEngineFixture" reason:nil userInfo:nil];
+    *result=failureMode==1 ? replacement : NULL;
 }
 @interface SRAEngineFailureHost : NSObject
 - (void)setDelegateInterfaceName:(id)value;
@@ -77,13 +80,31 @@ static void MissingResultEngine(Class cls,SEL sel,IMP replacement,IMP *result) {
 @end
 static void FailureObserver(id self,SEL cmd,id arg) {
     atomic_fetch_add(&observerCalls,1);
-    SRADelegateInvoke(&state,SRADelegateLoadOriginal(&failedInstallation),self,cmd,arg);
+    for(unsigned i=0;i<3;i++) if(object_getClass(self)==failureClasses[i]) {
+        SRADelegateInvoke(&state,SRADelegateLoadOriginal(&failedInstallations[i]),self,cmd,arg);
+        return;
+    }
+    atomic_fetch_add(&badCalls,1);
 }
-static void FailureScenario(Class cls) {
+static void FailureScenario(unsigned mode) {
+    const char *names[]={"SRAFailureNil","SRAFailureSelf","SRAFailureThrow"};
+    Class cls=objc_allocateClassPair([NSObject class],names[mode],0);
     SEL sel=@selector(setDelegateInterfaceName:);
-    if(SRADelegateInstall(&failedInstallation,MissingResultEngine,cls,sel,(IMP)FailureObserver))
-        atomic_fetch_add(&badCalls,1);
-    if(SRADelegateInstall(&failedInstallation,MissingResultEngine,cls,sel,(IMP)FailureObserver))
+    Method template=class_getInstanceMethod([SRAEngineFailureHost class],sel);
+    if(!cls || !class_addMethod(cls,sel,method_getImplementation(template),method_getTypeEncoding(template))) {
+        atomic_fetch_add(&badCalls,1);return;
+    }
+    objc_registerClassPair(cls);failureClasses[mode]=cls;failureMode=mode;
+    BOOL caught=NO;
+    @try {
+        if(SRADelegateInstall(&failedInstallations[mode],MissingResultEngine,cls,sel,(IMP)FailureObserver))
+            atomic_fetch_add(&badCalls,1);
+    } @catch(NSException *exception) {
+        caught=[exception.name isEqualToString:@"SRAEngineFixture"];
+        if(!caught)atomic_fetch_add(&badCalls,1);
+    }
+    if(caught!=(mode==2))atomic_fetch_add(&badCalls,1);
+    if(SRADelegateInstall(&failedInstallations[mode],MissingResultEngine,cls,sel,(IMP)FailureObserver))
         atomic_fetch_add(&badCalls,1);
     errno=EAGAIN;[(id)[cls new] setDelegateInterfaceName:expectedArgument];
     if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
@@ -134,11 +155,11 @@ int main(int argc, const char *argv[]) {
                 if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
             }}
         });
-        FailureScenario([SRAEngineFailureHost class]);
+        for(unsigned i=0;i<3;i++)FailureScenario(i);
         unsigned b=atomic_load(&baseCalls),p=atomic_load(&priorCalls),o=atomic_load(&observerCalls),e=atomic_load(&badCalls);
         unsigned entries=atomic_load(&entryEvents),returns=atomic_load(&returnEvents);
-        BOOL passed=(b==16002 && p==16001 && o==16002 && e==0 && entries==32 && returns==32 && missingEngineCalls==1);
-        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 delayedPublicationTested=1 synchronousReentryTested=1 missingResultFallbackTested=1 missingEngineCalls=%u engineInternalWindowTested=0 competingInstallerTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns,missingEngineCalls);
+        BOOL passed=(b==16004 && p==16001 && o==16004 && e==0 && entries==32 && returns==32 && missingEngineCalls==3);
+        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 delayedPublicationTested=1 synchronousReentryTested=1 failureFixtures=3 engineExceptionPropagationTested=1 failureEngineCalls=%u engineInternalWindowTested=0 competingInstallerTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns,missingEngineCalls);
         // Do not dlclose a hook engine with active trampolines. Process exit retires this host.
         return passed ? 0 : 1;
     }

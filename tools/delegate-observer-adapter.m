@@ -11,8 +11,10 @@
 static SRADelegateInstallation SRADelegateInstallationState;
 static SRADelegateObserver SRADelegateState;
 static os_log_t SRADelegateLog;
-// Single-attempt admission only; does not synchronize target-method dispatch.
-static atomic_bool SRADelegateAttempted = ATOMIC_VAR_INIT(false);
+// Separate initialization admission protects log/event state from repeated
+// initialization after callbacks become active. It is not an installed flag
+// and does not serialize other libraries' method installers.
+static atomic_bool SRADelegateInitializationAttempted = ATOMIC_VAR_INIT(false);
 
 static void SRADelegateLogEvent(unsigned ticket, BOOL returning, const char *kind) {
     os_log(SRADelegateLog, "DelegateObservation seq=%u returning=%d kind=%{public}s ticks=%llu", ticket, returning, kind, (unsigned long long)mach_absolute_time());
@@ -37,7 +39,7 @@ static void SRADelegateHook(id receiver, SEL selector, id argument) {
 // product. An adapter object file by itself never enables observation.
 BOOL SRADelegateObserverInstall(void);
 BOOL SRADelegateObserverInstall(void) {
-    if (!SRADelegateBeginInstall(&SRADelegateAttempted)) return NO;
+    if (!SRADelegateBeginInstall(&SRADelegateInitializationAttempted)) return NO;
     SRADelegateLog=os_log_create("local.diagnostic.delegate-observer", "delegate-call");
     const char *process=getprogname();
     if (!process || strcmp(process,"nesessionmanager")!=0) {
