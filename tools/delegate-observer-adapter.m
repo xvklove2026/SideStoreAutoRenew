@@ -1,0 +1,59 @@
+// Preparation source only: no constructor, package filter or automatic installation.
+#import "delegate-observer-core.h"
+#import <os/log.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <stdlib.h>
+
+static SRADelegateOriginal SRADelegateSaved;
+static SRADelegateObserver SRADelegateState;
+static os_log_t SRADelegateLog;
+static BOOL SRADelegateAttempted;
+
+static void SRADelegateLogEvent(unsigned ticket, BOOL returning, const char *kind) {
+    os_log(SRADelegateLog, "DelegateObservation seq=%u returning=%d kind=%{public}s", ticket, returning, kind);
+}
+static void SRADelegateHook(id receiver, SEL selector, id argument) {
+    SRADelegateInvoke(&SRADelegateState, SRADelegateSaved, receiver, selector, argument);
+}
+
+// Must be called once on a serialized initialization path by a reviewed diagnostic
+// product. An adapter object file by itself never enables observation.
+BOOL SRADelegateObserverInstall(void);
+BOOL SRADelegateObserverInstall(void) {
+    if (SRADelegateAttempted) return NO;
+    SRADelegateAttempted=YES;
+    SRADelegateLog=os_log_create("local.diagnostic.delegate-observer", "delegate-call");
+    const char *process=getprogname();
+    if (!process || strcmp(process,"nesessionmanager")!=0) {
+        os_log(SRADelegateLog,"DelegateObserver skipped: wrong process");
+        return NO;
+    }
+    Class cls=objc_getClass("NESMVPNSession");
+    SEL selector=sel_registerName("setDelegateInterfaceName:");
+    Method method=cls ? class_getInstanceMethod(cls,selector) : NULL;
+    if (!SRADelegateMethodMatches(method)) {
+        os_log(SRADelegateLog,"DelegateObserver skipped: method signature mismatch");
+        return NO;
+    }
+    typedef void (*SRAInstallHook)(Class, SEL, IMP, IMP *);
+    SRAInstallHook hook=(SRAInstallHook)dlsym(RTLD_DEFAULT,"MSHookMessageEx");
+    if (!hook) {
+        os_log(SRADelegateLog,"DelegateObserver skipped: hook API unavailable");
+        return NO;
+    }
+    atomic_init(&SRADelegateState.tickets,0);
+    SRADelegateState.limit=32;
+    SRADelegateState.event=SRADelegateLogEvent;
+    SRADelegateSaved=(SRADelegateOriginal)method_getImplementation(method);
+    if (!SRADelegateSaved) return NO;
+    hook(cls,selector,(IMP)SRADelegateHook,(IMP *)&SRADelegateSaved);
+    // MSHookMessageEx has no status return. Inspect saved original; never claim
+    // successful dispatch solely from method availability or this marker.
+    if (!SRADelegateSaved) {
+        os_log_error(SRADelegateLog,"DelegateObserver hook returned no original; deployment must stop");
+        return NO;
+    }
+    os_log(SRADelegateLog,"DelegateObserver installed; dispatch unverified; maxEvents=32");
+    return YES;
+}

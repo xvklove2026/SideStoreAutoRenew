@@ -1,0 +1,17 @@
+name: Validate delegate observer core (no installation)
+on:
+  push:
+    branches: ['diagnostic/delegate-check']
+    paths: ['tools/delegate-observer-*', 'tools/check-delegate-observer.sh', '.github/workflows/delegate-check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  core:
+    runs-on: macos-15-intel
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Run host behavior tests and compile both iOS architectures
+        shell: bash
+        run: sh tools/check-delegate-observer.sh
