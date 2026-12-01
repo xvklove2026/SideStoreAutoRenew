@@ -1,5 +1,5 @@
 // Preparation source only: no constructor, package filter or automatic installation.
-#import "delegate-observer-core.h"
+#import "delegate-observer-install.h"
 #import <os/log.h>
 #include <dlfcn.h>
 #include <unistd.h>
@@ -8,7 +8,7 @@
 #include <mach/mach_time.h>
 #include <stdint.h>
 
-static SRADelegateOriginal SRADelegateSaved;
+static SRADelegateInstallation SRADelegateInstallationState;
 static SRADelegateObserver SRADelegateState;
 static os_log_t SRADelegateLog;
 // Single-attempt admission only; does not synchronize target-method dispatch.
@@ -30,7 +30,7 @@ static void SRADelegateLogEvent(unsigned ticket, BOOL returning, const char *kin
     }
 }
 static void SRADelegateHook(id receiver, SEL selector, id argument) {
-    SRADelegateInvoke(&SRADelegateState, SRADelegateSaved, receiver, selector, argument);
+    SRADelegateInvoke(&SRADelegateState, SRADelegateLoadOriginal(&SRADelegateInstallationState), receiver, selector, argument);
 }
 
 // Must be called once on a serialized initialization path by a reviewed diagnostic
@@ -60,13 +60,10 @@ BOOL SRADelegateObserverInstall(void) {
     atomic_init(&SRADelegateState.tickets,0);
     SRADelegateState.limit=32;
     SRADelegateState.event=SRADelegateLogEvent;
-    SRADelegateSaved=(SRADelegateOriginal)method_getImplementation(method);
-    if (!SRADelegateSaved) return NO;
-    hook(cls,selector,(IMP)SRADelegateHook,(IMP *)&SRADelegateSaved);
-    // MSHookMessageEx has no status return. Inspect saved original; never claim
-    // successful dispatch solely from method availability or this marker.
-    if (!SRADelegateSaved) {
-        os_log_error(SRADelegateLog,"DelegateObserver hook returned no original; deployment must stop");
+    // Deployment must serialize this target against other installers for the
+    // snapshot-to-engine-return interval. Our admission is not a process-wide lock.
+    if (!SRADelegateInstall(&SRADelegateInstallationState,hook,cls,selector,(IMP)SRADelegateHook)) {
+        os_log_error(SRADelegateLog,"DelegateObserver install unconfirmed; replacement may be active; deployment must stop");
         return NO;
     }
     os_log(SRADelegateLog,"DelegateObserver installed; dispatch unverified; maxEvents=32");
