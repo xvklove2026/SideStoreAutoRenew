@@ -4,6 +4,9 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <execinfo.h>
+#include <mach/mach_time.h>
+#include <stdint.h>
 
 static SRADelegateOriginal SRADelegateSaved;
 static SRADelegateObserver SRADelegateState;
@@ -11,7 +14,19 @@ static os_log_t SRADelegateLog;
 static BOOL SRADelegateAttempted;
 
 static void SRADelegateLogEvent(unsigned ticket, BOOL returning, const char *kind) {
-    os_log(SRADelegateLog, "DelegateObservation seq=%u returning=%d kind=%{public}s", ticket, returning, kind);
+    os_log(SRADelegateLog, "DelegateObservation seq=%u returning=%d kind=%{public}s ticks=%llu", ticket, returning, kind, (unsigned long long)mach_absolute_time());
+    if (returning || ticket>4) return;
+    void *frames[8];
+    const int count=backtrace(frames,8);
+    for (int i=0;i<count;i++) {
+        Dl_info info={0};
+        if (!dladdr(frames[i],&info) || !info.dli_fbase || !info.dli_fname) continue;
+        const char *slash=strrchr(info.dli_fname,'/');
+        const char *image=slash ? slash+1 : info.dli_fname;
+        const uintptr_t address=(uintptr_t)frames[i], base=(uintptr_t)info.dli_fbase;
+        if(address<base)continue;
+        os_log(SRADelegateLog,"DelegateFrame seq=%u frame=%d image=%{public}s offset=%llu",ticket,i,image,(unsigned long long)(address-base));
+    }
 }
 static void SRADelegateHook(id receiver, SEL selector, id argument) {
     SRADelegateInvoke(&SRADelegateState, SRADelegateSaved, receiver, selector, argument);

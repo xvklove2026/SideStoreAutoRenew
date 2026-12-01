@@ -1,6 +1,7 @@
 #import "delegate-observer-core.h"
 #include <stdio.h>
 #include <stdlib.h>
+#import <dispatch/dispatch.h>
 
 @interface SRADelegateTestHost : NSObject
 - (void)setDelegateInterfaceName:(id)value;
@@ -50,6 +51,47 @@ static void Scenario(id argument, const char *kind, BOOL throwing) {
     }
     Check(calls==5 && events==4 && atomic_load(&state.tickets)==2);
 }
+static atomic_uint parallelCalls, parallelFailures;
+static atomic_uint entries[32], returns[32];
+static void ParallelOriginal(id receiver, SEL selector, id argument) {
+    atomic_fetch_add(&parallelCalls,1);
+    if (receiver!=expectedReceiver || selector!=expectedSelector || argument || errno!=EAGAIN)
+        atomic_fetch_add(&parallelFailures,1);
+    errno=ECONNREFUSED;
+}
+static void ParallelEvent(unsigned ticket, BOOL returning, const char *kind) {
+    if (ticket<1 || ticket>32 || strcmp(kind,"nil")) {
+        atomic_fetch_add(&parallelFailures,1);
+        return;
+    }
+    if (returning) {
+        if (atomic_load(&entries[ticket-1])!=1) atomic_fetch_add(&parallelFailures,1);
+        atomic_fetch_add(&returns[ticket-1],1);
+    } else atomic_fetch_add(&entries[ticket-1],1);
+    errno=EIO;
+}
+static void ParallelScenario(void) {
+    SRADelegateObserver state={.limit=32,.event=ParallelEvent};
+    atomic_init(&state.tickets,0);
+    atomic_init(&parallelCalls,0);atomic_init(&parallelFailures,0);
+    for(unsigned i=0;i<32;i++){atomic_init(&entries[i],0);atomic_init(&returns[i],0);}
+    // A pointer is captured because copying a struct containing atomics is not
+    // a synchronization operation. The apply call joins before state goes away.
+    SRADelegateObserver *shared=&state;
+    dispatch_apply(8,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t worker){
+        (void)worker;
+        @autoreleasepool {
+            for(unsigned i=0;i<1000;i++) {
+                errno=EAGAIN;
+                SRADelegateInvoke(shared,ParallelOriginal,expectedReceiver,expectedSelector,nil);
+                if(errno!=ECONNREFUSED)atomic_fetch_add(&parallelFailures,1);
+            }
+        }
+    });
+    Check(atomic_load(&parallelCalls)==8000 && atomic_load(&parallelFailures)==0);
+    Check(atomic_load(&state.tickets)==32);
+    for(unsigned i=0;i<32;i++)Check(atomic_load(&entries[i])==1 && atomic_load(&returns[i])==1);
+}
 int main(void) {
     @autoreleasepool {
         expectedReceiver=[SRADelegateTestHost new];
@@ -74,7 +116,8 @@ int main(void) {
         @try { SRADelegateInvoke(&disabled,Original,expectedReceiver,expectedSelector,nil); }
         @catch (NSException *e) { caught=[e.name isEqualToString:@"OriginalException"]; }
         Check(caught && calls==1);
-        printf("delegate-core failures=%u scenarios=9 signatureChecks=4\n",failures);
+        ParallelScenario();
+        printf("delegate-core failures=%u sequentialScenarios=9 signatureChecks=4 parallelCalls=8000 hookInstallationTested=0\n",failures);
         return failures ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 }
