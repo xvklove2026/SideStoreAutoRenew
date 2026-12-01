@@ -1,0 +1,74 @@
+#import "delegate-observer-core.h"
+#import <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+// Resolve only the bootstrap containing this executable; never cache to disk.
+static NSString *EnginePath(void) {
+    static const char anchor=0;
+    Dl_info info={0};
+    if (!dladdr(&anchor,&info) || !info.dli_fname) return nil;
+    NSArray<NSString *> *parts=[@(info.dli_fname) componentsSeparatedByString:@"/"];
+    for(NSUInteger i=0;i<parts.count;i++) {
+        if([parts[i] hasPrefix:@".jbroot-"]) {
+            NSString *root=[[parts subarrayWithRange:NSMakeRange(0,i+1)] componentsJoinedByString:@"/"];
+            return [root stringByAppendingString:@"/usr/lib/libsubstrate.dylib"];
+        }
+    }
+    return nil; // This diagnostic targets roothide only, no path guessing.
+}
+static atomic_uint baseCalls, priorCalls, observerCalls, badCalls;
+static SRADelegateOriginal baseOriginal, observerOriginal;
+static SRADelegateObserver state;
+@interface SRAEngineHost : NSObject
+- (void)setDelegateInterfaceName:(id)value;
+@end
+@implementation SRAEngineHost
+- (void)setDelegateInterfaceName:(id)value {
+    atomic_fetch_add(&baseCalls,1);
+    if(value || errno!=EAGAIN)atomic_fetch_add(&badCalls,1);
+    errno=ECONNREFUSED;
+}
+@end
+static void Prior(id self,SEL cmd,id arg) {
+    atomic_fetch_add(&priorCalls,1);
+    baseOriginal(self,cmd,arg);
+}
+static void Observer(id self,SEL cmd,id arg) {
+    atomic_fetch_add(&observerCalls,1);
+    SRADelegateInvoke(&state,observerOriginal,self,cmd,arg);
+}
+int main(void) {
+    @autoreleasepool {
+        NSString *path=EnginePath();
+        if(!path){fprintf(stderr,"engine-host: bootstrap unresolved\n");return 2;}
+        void *handle=dlopen(path.fileSystemRepresentation,RTLD_NOW|RTLD_LOCAL);
+        if(!handle){fprintf(stderr,"engine-host: engine load failed\n");return 3;}
+        typedef void (*Hook)(Class,SEL,IMP,IMP *);
+        Hook hook=(Hook)dlsym(handle,"MSHookMessageEx");
+        if(!hook){fprintf(stderr,"engine-host: hook symbol absent\n");return 4;}
+        Class cls=[SRAEngineHost class];SEL selector=@selector(setDelegateInterfaceName:);
+        Method method=class_getInstanceMethod(cls,selector);
+        if(!SRADelegateMethodMatches(method))return 5;
+        atomic_init(&state.tickets,0);state.limit=0;state.event=NULL;
+        // Install before dispatch: this deliberately does NOT test concurrent installation.
+        hook(cls,selector,(IMP)Prior,(IMP *)&baseOriginal);
+        if(!baseOriginal)return 6;
+        hook(cls,selector,(IMP)Observer,(IMP *)&observerOriginal);
+        if(!observerOriginal)return 7;
+        SRAEngineHost *host=[SRAEngineHost new];
+        dispatch_apply(8,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t i){
+            (void)i;
+            @autoreleasepool {for(unsigned j=0;j<1000;j++) {
+                errno=EAGAIN;[host setDelegateInterfaceName:nil];
+                if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
+            }}
+        });
+        unsigned b=atomic_load(&baseCalls),p=atomic_load(&priorCalls),o=atomic_load(&observerCalls),e=atomic_load(&badCalls);
+        BOOL passed=(b==8000 && p==8000 && o==8000 && e==0);
+        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u concurrentInstallTested=0 systemTargets=0\n",passed,b,p,o,e);
+        // Do not dlclose a hook engine with active trampolines. Process exit retires this host.
+        return passed ? 0 : 1;
+    }
+}

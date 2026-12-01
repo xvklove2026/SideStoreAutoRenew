@@ -15,3 +15,16 @@ jobs:
       - name: Run host behavior tests and compile both iOS architectures
         shell: bash
         run: sh tools/check-delegate-observer.sh
+      - name: Compile isolated on-device engine host (unsigned)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p engine-host-output
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror -framework Foundation tools/delegate-observer-engine-host.m -o engine-host-output/delegate-engine-host
+          shasum -a 256 engine-host-output/delegate-engine-host > engine-host-output/delegate-engine-host.sha256
+      - name: Retain unsigned diagnostic for device signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: delegate-engine-host-unsigned
+          path: engine-host-output/
+          retention-days: 7
