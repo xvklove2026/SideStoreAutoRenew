@@ -1,4 +1,4 @@
-#import "delegate-observer-core.h"
+#import "delegate-observer-install.h"
 #import <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <stdio.h>
@@ -35,7 +35,10 @@ static void TestEvent(unsigned ticket, BOOL returning, const char *kind) {
     // Deliberately clobber errno: the wrapper must restore it on both sides.
     errno=EIO;
 }
-static SRADelegateOriginal baseOriginal, observerOriginal;
+static SRADelegateOriginal baseOriginal;
+static SRADelegateInstallation installation;
+static SRADelegateEngine realEngine;
+static id testHost;
 static SRADelegateObserver state;
 @interface SRAEngineHost : NSObject
 - (void)setDelegateInterfaceName:(id)value;
@@ -53,7 +56,24 @@ static void Prior(id self,SEL cmd,id arg) {
 }
 static void Observer(id self,SEL cmd,id arg) {
     atomic_fetch_add(&observerCalls,1);
-    SRADelegateInvoke(&state,observerOriginal,self,cmd,arg);
+    SRADelegateInvoke(&state,SRADelegateLoadOriginal(&installation),self,cmd,arg);
+}
+static void DelayedResultEngine(Class cls,SEL sel,IMP replacement,IMP *result) {
+    IMP local=NULL;
+    realEngine(cls,sel,replacement,&local);
+    // Deterministically exercise the publication window, including same-thread
+    // reentry. A waiting callback would deadlock here and hit the outer timeout.
+    errno=EAGAIN;
+    [testHost setDelegateInterfaceName:expectedArgument];
+    if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
+    dispatch_apply(8,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t i){
+        (void)i;
+        @autoreleasepool {for(unsigned j=0;j<1000;j++) {
+            errno=EAGAIN;[testHost setDelegateInterfaceName:expectedArgument];
+            if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
+        }}
+    });
+    *result=local;
 }
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
@@ -71,12 +91,12 @@ int main(int argc, const char *argv[]) {
         if(!SRADelegateMethodMatches(method))return 5;
         expectedArgument=@"pdp_ip_test";
         atomic_init(&state.tickets,0);state.limit=32;state.event=TestEvent;
-        // Install before dispatch: this deliberately does NOT test concurrent installation.
         hook(cls,selector,(IMP)Prior,(IMP *)&baseOriginal);
         if(!baseOriginal)return 6;
-        hook(cls,selector,(IMP)Observer,(IMP *)&observerOriginal);
-        if(!observerOriginal)return 7;
         SRAEngineHost *host=[SRAEngineHost new];
+        testHost=host;realEngine=hook;
+        if(!SRADelegateInstall(&installation,DelayedResultEngine,cls,selector,(IMP)Observer))return 7;
+        if(SRADelegateInstall(&installation,DelayedResultEngine,cls,selector,(IMP)Observer))return 8;
         dispatch_apply(8,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t i){
             (void)i;
             @autoreleasepool {for(unsigned j=0;j<1000;j++) {
@@ -86,8 +106,8 @@ int main(int argc, const char *argv[]) {
         });
         unsigned b=atomic_load(&baseCalls),p=atomic_load(&priorCalls),o=atomic_load(&observerCalls),e=atomic_load(&badCalls);
         unsigned entries=atomic_load(&entryEvents),returns=atomic_load(&returnEvents);
-        BOOL passed=(b==8000 && p==8000 && o==8000 && e==0 && entries==32 && returns==32);
-        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 concurrentInstallTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns);
+        BOOL passed=(b==16001 && p==16001 && o==16001 && e==0 && entries==32 && returns==32);
+        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 delayedPublicationTested=1 synchronousReentryTested=1 engineInternalWindowTested=0 competingInstallerTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns);
         // Do not dlclose a hook engine with active trampolines. Process exit retires this host.
         return passed ? 0 : 1;
     }
