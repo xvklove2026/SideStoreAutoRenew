@@ -25,6 +25,16 @@ static NSString *EnginePath(void) {
     return nil; // This diagnostic targets roothide only, no path guessing.
 }
 static atomic_uint baseCalls, priorCalls, observerCalls, badCalls;
+static atomic_uint entryEvents, returnEvents;
+static id expectedArgument;
+static void TestEvent(unsigned ticket, BOOL returning, const char *kind) {
+    if(ticket<1 || ticket>32 || strcmp(kind,"cellular")!=0)
+        atomic_fetch_add(&badCalls,1);
+    if(returning)atomic_fetch_add(&returnEvents,1);
+    else atomic_fetch_add(&entryEvents,1);
+    // Deliberately clobber errno: the wrapper must restore it on both sides.
+    errno=EIO;
+}
 static SRADelegateOriginal baseOriginal, observerOriginal;
 static SRADelegateObserver state;
 @interface SRAEngineHost : NSObject
@@ -33,7 +43,7 @@ static SRADelegateObserver state;
 @implementation SRAEngineHost
 - (void)setDelegateInterfaceName:(id)value {
     atomic_fetch_add(&baseCalls,1);
-    if(value || errno!=EAGAIN)atomic_fetch_add(&badCalls,1);
+    if(value!=expectedArgument || errno!=EAGAIN)atomic_fetch_add(&badCalls,1);
     errno=ECONNREFUSED;
 }
 @end
@@ -59,7 +69,8 @@ int main(int argc, const char *argv[]) {
         Class cls=[SRAEngineHost class];SEL selector=@selector(setDelegateInterfaceName:);
         Method method=class_getInstanceMethod(cls,selector);
         if(!SRADelegateMethodMatches(method))return 5;
-        atomic_init(&state.tickets,0);state.limit=0;state.event=NULL;
+        expectedArgument=@"pdp_ip_test";
+        atomic_init(&state.tickets,0);state.limit=32;state.event=TestEvent;
         // Install before dispatch: this deliberately does NOT test concurrent installation.
         hook(cls,selector,(IMP)Prior,(IMP *)&baseOriginal);
         if(!baseOriginal)return 6;
@@ -69,13 +80,14 @@ int main(int argc, const char *argv[]) {
         dispatch_apply(8,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t i){
             (void)i;
             @autoreleasepool {for(unsigned j=0;j<1000;j++) {
-                errno=EAGAIN;[host setDelegateInterfaceName:nil];
+                errno=EAGAIN;[host setDelegateInterfaceName:expectedArgument];
                 if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
             }}
         });
         unsigned b=atomic_load(&baseCalls),p=atomic_load(&priorCalls),o=atomic_load(&observerCalls),e=atomic_load(&badCalls);
-        BOOL passed=(b==8000 && p==8000 && o==8000 && e==0);
-        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u concurrentInstallTested=0 systemTargets=0\n",passed,b,p,o,e);
+        unsigned entries=atomic_load(&entryEvents),returns=atomic_load(&returnEvents);
+        BOOL passed=(b==8000 && p==8000 && o==8000 && e==0 && entries==32 && returns==32);
+        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 concurrentInstallTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns);
         // Do not dlclose a hook engine with active trampolines. Process exit retires this host.
         return passed ? 0 : 1;
     }
