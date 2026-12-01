@@ -4,7 +4,7 @@ set -eu
 : "${APELIN_PREFIX?}"
 [ "$APELIN_BOOTSTRAP" = roothide ] || { echo 'Only the reviewed roothide library is available' >&2; exit 1; }
 [ "$APELIN_ARCHITECTURE" = iphoneos-arm64e ]
-(cd tools/cloud-vpn-observer && shasum -a 256 -c SHA256SUMS)
+(cd tools/cloud-vpn-observer && sha256sum -c SHA256SUMS)
 cloud_id="$(cat tools/cloud-vpn-observer/build-id.txt)"
 [ -n "$cloud_id" ]
 stage="$(mktemp -d "${TMPDIR:?}vpnobserver.XXXXXX")"
