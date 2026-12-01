@@ -43,6 +43,14 @@ static unsigned failureMode;
 static SRADelegateEngine realEngine;
 static id testHost;
 static SRADelegateObserver state;
+static atomic_uint contextEntries,contextReturns;
+static void HostContextEvent(unsigned ticket,BOOL returning,const char *kind,id receiver,SEL selector) {
+    if(ticket<1 || ticket>32 || strcmp(kind,"cellular") || receiver!=testHost ||
+       selector!=@selector(setDelegateInterfaceName:))atomic_fetch_add(&badCalls,1);
+    if(returning)atomic_fetch_add(&contextReturns,1);
+    else atomic_fetch_add(&contextEntries,1);
+    errno=EIO;
+}
 @interface SRAEngineHost : NSObject
 - (void)setDelegateInterfaceName:(id)value;
 @end
@@ -141,7 +149,7 @@ int main(int argc, const char *argv[]) {
         Method method=class_getInstanceMethod(cls,selector);
         if(!SRADelegateMethodMatches(method))return 5;
         expectedArgument=@"pdp_ip_test";
-        atomic_init(&state.tickets,0);state.limit=32;state.event=TestEvent;
+        atomic_init(&state.tickets,0);state.limit=32;state.event=TestEvent;state.contextEvent=HostContextEvent;
         hook(cls,selector,(IMP)Prior,(IMP *)&baseOriginal);
         if(!baseOriginal)return 6;
         SRAEngineHost *host=[SRAEngineHost new];
@@ -158,8 +166,9 @@ int main(int argc, const char *argv[]) {
         for(unsigned i=0;i<3;i++)FailureScenario(i);
         unsigned b=atomic_load(&baseCalls),p=atomic_load(&priorCalls),o=atomic_load(&observerCalls),e=atomic_load(&badCalls);
         unsigned entries=atomic_load(&entryEvents),returns=atomic_load(&returnEvents);
-        BOOL passed=(b==16004 && p==16001 && o==16004 && e==0 && entries==32 && returns==32 && missingEngineCalls==3);
+        BOOL passed=(b==16004 && p==16001 && o==16004 && e==0 && entries==32 && returns==32 && missingEngineCalls==3 && atomic_load(&contextEntries)==32 && atomic_load(&contextReturns)==32);
         printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 delayedPublicationTested=1 synchronousReentryTested=1 failureFixtures=3 engineExceptionPropagationTested=1 failureEngineCalls=%u engineInternalWindowTested=0 competingInstallerTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns,missingEngineCalls);
+        printf("context-events entries=%u returns=%u receiverAndSelectorChecked=1\n",atomic_load(&contextEntries),atomic_load(&contextReturns));
         // Do not dlclose a hook engine with active trampolines. Process exit retires this host.
         return passed ? 0 : 1;
     }

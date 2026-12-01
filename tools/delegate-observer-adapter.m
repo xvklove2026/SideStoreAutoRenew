@@ -16,8 +16,13 @@ static os_log_t SRADelegateLog;
 // and does not serialize other libraries' method installers.
 static atomic_bool SRADelegateInitializationAttempted = ATOMIC_VAR_INIT(false);
 
-static void SRADelegateLogEvent(unsigned ticket, BOOL returning, const char *kind) {
-    os_log(SRADelegateLog, "DelegateObservation seq=%u returning=%d kind=%{public}s ticks=%llu", ticket, returning, kind, (unsigned long long)mach_absolute_time());
+static uintptr_t SRADelegateReceiverMask;
+// Process-local address token only: address reuse may reuse a token after dealloc.
+// This does not identify a VPN profile or a persistent session.
+static void SRADelegateLogEvent(unsigned ticket, BOOL returning, const char *kind, id receiver, SEL selector) {
+    (void)selector;
+    const unsigned long long token=(unsigned long long)((uintptr_t)(__bridge void *)receiver ^ SRADelegateReceiverMask);
+    os_log(SRADelegateLog, "DelegateObservation seq=%u receiverToken=%llu returning=%d kind=%{public}s ticks=%llu", ticket, token, returning, kind, (unsigned long long)mach_absolute_time());
     if (returning || ticket>4) return;
     void *frames[8];
     const int count=backtrace(frames,8);
@@ -28,7 +33,7 @@ static void SRADelegateLogEvent(unsigned ticket, BOOL returning, const char *kin
         const char *image=slash ? slash+1 : info.dli_fname;
         const uintptr_t address=(uintptr_t)frames[i], base=(uintptr_t)info.dli_fbase;
         if(address<base)continue;
-        os_log(SRADelegateLog,"DelegateFrame seq=%u frame=%d image=%{public}s offset=%llu",ticket,i,image,(unsigned long long)(address-base));
+        os_log(SRADelegateLog,"DelegateFrame seq=%u receiverToken=%llu frame=%d image=%{public}s offset=%llu",ticket,token,i,image,(unsigned long long)(address-base));
     }
 }
 static void SRADelegateHook(id receiver, SEL selector, id argument) {
@@ -59,9 +64,10 @@ BOOL SRADelegateObserverInstall(void) {
         os_log(SRADelegateLog,"DelegateObserver skipped: hook API unavailable");
         return NO;
     }
+    arc4random_buf(&SRADelegateReceiverMask,sizeof(SRADelegateReceiverMask));
     atomic_init(&SRADelegateState.tickets,0);
     SRADelegateState.limit=32;
-    SRADelegateState.event=SRADelegateLogEvent;
+    SRADelegateState.contextEvent=SRADelegateLogEvent;
     // Deployment must serialize this target against other installers for the
     // snapshot-to-engine-return interval. Our admission is not a process-wide lock.
     if (!SRADelegateInstall(&SRADelegateInstallationState,hook,cls,selector,(IMP)SRADelegateHook)) {

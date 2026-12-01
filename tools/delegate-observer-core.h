@@ -15,10 +15,14 @@ static inline BOOL SRADelegateBeginInstall(atomic_bool *attempted) {
 
 typedef void (*SRADelegateOriginal)(id, SEL, id);
 typedef void (*SRADelegateEvent)(unsigned, BOOL, const char *);
+// Borrowed receiver/selector are valid only for this synchronous notification.
+// No global or thread-local context: nested calls keep their own arguments.
+typedef void (*SRADelegateContextEvent)(unsigned, BOOL, const char *, id, SEL);
 typedef struct {
     atomic_uint tickets;
     unsigned limit;
     SRADelegateEvent event;
+    SRADelegateContextEvent contextEvent;
 } SRADelegateObserver;
 
 static inline BOOL SRADelegateMethodMatches(Method method) {
@@ -50,26 +54,29 @@ static inline const char *SRADelegateKind(id argument) {
     return "other";
 }
 
-static inline void SRADelegateEmit(SRADelegateEvent event, unsigned ticket, BOOL returning, const char *kind) {
-    @try { event(ticket, returning, kind); }
-    @catch (__unused NSException *exception) { /* Diagnostic errors never replace the original call. */ }
+static inline void SRADelegateEmit(SRADelegateObserver *state, unsigned ticket, BOOL returning,
+    const char *kind, id receiver, SEL selector) {
+    @try { if (state->event) state->event(ticket, returning, kind); }
+    @catch (__unused NSException *exception) { /* Preserve original dispatch. */ }
+    @try { if (state->contextEvent) state->contextEvent(ticket, returning, kind, receiver, selector); }
+    @catch (__unused NSException *exception) { /* Preserve original dispatch. */ }
 }
 
 // Preconditions: state and original are valid; caller owns installation and lifetime.
 static inline void SRADelegateInvoke(SRADelegateObserver *state, SRADelegateOriginal original,
     id receiver, SEL selector, id argument) {
     const int incoming = errno;
-    const unsigned ticket = state->event ? SRADelegateTicket(state) : 0;
+    const unsigned ticket = (state->event || state->contextEvent) ? SRADelegateTicket(state) : 0;
     const char *kind = "unclassified";
     if (ticket) {
         @try { kind = SRADelegateKind(argument); }
         @catch (__unused NSException *exception) { kind = "classification-exception"; }
-        SRADelegateEmit(state->event, ticket, NO, kind);
+        SRADelegateEmit(state, ticket, NO, kind, receiver, selector);
     }
     errno = incoming;
     original(receiver, selector, argument);
     const int outgoing = errno;
-    if (ticket) SRADelegateEmit(state->event, ticket, YES, kind);
+    if (ticket) SRADelegateEmit(state, ticket, YES, kind, receiver, selector);
     errno = outgoing;
 }
 #endif

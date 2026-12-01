@@ -143,6 +143,50 @@ static void InstallAdmissionScenario(void) {
     });
     Check(atomic_load(&winners)==1 && !SRADelegateBeginInstall(&attempted));
 }
+static SRADelegateObserver contextState;
+static id contextReceivers[2];
+static uintptr_t contextSeen[32];
+static atomic_uint contextEntries[32],contextReturns[32],contextCalls,contextErrors;
+static atomic_bool contextNested;
+static void ContextOriginal(id receiver,SEL selector,id argument) {
+    if((receiver!=contextReceivers[0] && receiver!=contextReceivers[1]) ||
+       selector!=@selector(setDelegateInterfaceName:) || argument || errno!=EAGAIN)
+        atomic_fetch_add(&contextErrors,1);
+    atomic_fetch_add(&contextCalls,1);errno=ECONNREFUSED;
+}
+static void ContextEvent(unsigned ticket,BOOL returning,const char *kind,id receiver,SEL selector) {
+    if(ticket<1 || ticket>32){atomic_fetch_add(&contextErrors,1);return;}
+    unsigned i=ticket-1;
+    if(strcmp(kind,"nil") || selector!=@selector(setDelegateInterfaceName:))atomic_fetch_add(&contextErrors,1);
+    uintptr_t identity=(uintptr_t)(__bridge void *)receiver;
+    if(returning) {
+        if(contextSeen[i]!=identity || atomic_load(&contextEntries[i])!=1)atomic_fetch_add(&contextErrors,1);
+        atomic_fetch_add(&contextReturns[i],1);
+    } else {
+        contextSeen[i]=identity;atomic_fetch_add(&contextEntries[i],1);
+        if(!atomic_exchange(&contextNested,true)) {
+            errno=EAGAIN;
+            SRADelegateInvoke(&contextState,ContextOriginal,contextReceivers[1],selector,nil);
+            if(errno!=ECONNREFUSED)atomic_fetch_add(&contextErrors,1);
+        }
+    }
+    errno=EIO;
+}
+static void ContextScenario(void) {
+    contextReceivers[0]=[NSObject new];contextReceivers[1]=[NSObject new];
+    contextState.limit=32;contextState.contextEvent=ContextEvent;
+    atomic_init(&contextState.tickets,0);
+    dispatch_apply(8,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t worker){
+        @autoreleasepool { for(unsigned i=0;i<1000;i++) {
+            errno=EAGAIN;
+            SRADelegateInvoke(&contextState,ContextOriginal,contextReceivers[worker%2],@selector(setDelegateInterfaceName:),nil);
+            if(errno!=ECONNREFUSED)atomic_fetch_add(&contextErrors,1);
+        }}
+    });
+    Check(atomic_load(&contextCalls)==8001 && atomic_load(&contextErrors)==0);
+    Check(atomic_load(&contextState.tickets)==32);
+    for(unsigned i=0;i<32;i++)Check(atomic_load(&contextEntries[i])==1 && atomic_load(&contextReturns[i])==1);
+}
 int main(void) {
     @autoreleasepool {
         expectedReceiver=[SRADelegateTestHost new];
@@ -170,7 +214,8 @@ int main(void) {
         ParallelScenario();
         DispatchScenario();
         InstallAdmissionScenario();
-        printf("delegate-core failures=%u sequentialScenarios=9 signatureChecks=4 parallelCalls=8000 objcDispatchChain=1 installAdmissionAttempts=64 substrateInstallationTested=0\n",failures);
+        ContextScenario();
+        printf("delegate-core failures=%u sequentialScenarios=9 signatureChecks=4 parallelCalls=8000 contextCalls=8001 contextNested=1 objcDispatchChain=1 installAdmissionAttempts=64 substrateInstallationTested=0\n",failures);
         return failures ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 }
