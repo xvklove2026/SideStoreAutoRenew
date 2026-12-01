@@ -5,6 +5,13 @@
 #include <stdatomic.h>
 #include <errno.h>
 #include <string.h>
+#include <stdbool.h>
+
+static inline BOOL SRADelegateBeginInstall(atomic_bool *attempted) {
+    bool expected=false;
+    return atomic_compare_exchange_strong_explicit(attempted,&expected,true,
+        memory_order_acq_rel,memory_order_acquire);
+}
 
 typedef void (*SRADelegateOriginal)(id, SEL, id);
 typedef void (*SRADelegateEvent)(unsigned, BOOL, const char *);

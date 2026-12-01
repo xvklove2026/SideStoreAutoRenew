@@ -92,6 +92,57 @@ static void ParallelScenario(void) {
     Check(atomic_load(&state.tickets)==32);
     for(unsigned i=0;i<32;i++)Check(atomic_load(&entries[i])==1 && atomic_load(&returns[i])==1);
 }
+@interface SRADelegateDispatchHost : NSObject
+- (void)setDelegateInterfaceName:(id)value;
+@end
+static unsigned dispatchOriginalCalls, dispatchPriorCalls, dispatchObserverCalls;
+static BOOL dispatchArgumentOK;
+static IMP dispatchBase;
+static SRADelegateOriginal dispatchPrevious;
+static SRADelegateObserver dispatchState;
+@implementation SRADelegateDispatchHost
+- (void)setDelegateInterfaceName:(id)value {
+    dispatchOriginalCalls++;
+    dispatchArgumentOK=(value==expectedArgument && errno==EAGAIN);
+    errno=ECONNREFUSED;
+}
+@end
+static void PriorHook(id receiver,SEL selector,id argument) {
+    dispatchPriorCalls++;
+    ((SRADelegateOriginal)dispatchBase)(receiver,selector,argument);
+}
+static void ObserverHook(id receiver,SEL selector,id argument) {
+    dispatchObserverCalls++;
+    SRADelegateInvoke(&dispatchState,dispatchPrevious,receiver,selector,argument);
+}
+static void DispatchScenario(void) {
+    SEL selector=@selector(setDelegateInterfaceName:);
+    Method method=class_getInstanceMethod([SRADelegateDispatchHost class],selector);
+    Check(SRADelegateMethodMatches(method));
+    dispatchBase=method_setImplementation(method,(IMP)PriorHook);
+    dispatchPrevious=(SRADelegateOriginal)method_setImplementation(method,(IMP)ObserverHook);
+    atomic_init(&dispatchState.tickets,0);
+    dispatchState.limit=0;dispatchState.event=NULL;
+    expectedArgument=@"en0";
+    SRADelegateDispatchHost *host=[SRADelegateDispatchHost new];
+    errno=EAGAIN;
+    [host setDelegateInterfaceName:expectedArgument];
+    Check(dispatchOriginalCalls==1 && dispatchPriorCalls==1 && dispatchObserverCalls==1);
+    Check(dispatchArgumentOK && errno==ECONNREFUSED);
+    // Restore the exact previous chain in reverse order in this isolated host.
+    Check(method_setImplementation(method,(IMP)dispatchPrevious)==(IMP)ObserverHook);
+    Check(method_setImplementation(method,dispatchBase)==(IMP)PriorHook);
+}
+static void InstallAdmissionScenario(void) {
+    atomic_bool attempted;atomic_init(&attempted,false);
+    atomic_uint winners;atomic_init(&winners,0);
+    atomic_bool *sharedAttempt=&attempted;atomic_uint *sharedWinners=&winners;
+    dispatch_apply(64,dispatch_get_global_queue(QOS_CLASS_DEFAULT,0),^(size_t i){
+        (void)i;
+        if(SRADelegateBeginInstall(sharedAttempt))atomic_fetch_add(sharedWinners,1);
+    });
+    Check(atomic_load(&winners)==1 && !SRADelegateBeginInstall(&attempted));
+}
 int main(void) {
     @autoreleasepool {
         expectedReceiver=[SRADelegateTestHost new];
@@ -117,7 +168,9 @@ int main(void) {
         @catch (NSException *e) { caught=[e.name isEqualToString:@"OriginalException"]; }
         Check(caught && calls==1);
         ParallelScenario();
-        printf("delegate-core failures=%u sequentialScenarios=9 signatureChecks=4 parallelCalls=8000 hookInstallationTested=0\n",failures);
+        DispatchScenario();
+        InstallAdmissionScenario();
+        printf("delegate-core failures=%u sequentialScenarios=9 signatureChecks=4 parallelCalls=8000 objcDispatchChain=1 installAdmissionAttempts=64 substrateInstallationTested=0\n",failures);
         return failures ? EXIT_FAILURE : EXIT_SUCCESS;
     }
 }
