@@ -13,7 +13,10 @@ static NSString *EnginePath(void) {
     for(NSUInteger i=0;i<parts.count;i++) {
         if([parts[i] hasPrefix:@".jbroot-"]) {
             NSString *root=[[parts subarrayWithRange:NSMakeRange(0,i+1)] componentsJoinedByString:@"/"];
-            return [root stringByAppendingString:@"/usr/lib/libsubstrate.dylib"];
+            // The device's compatibility libsubstrate symlink has an absolute
+            // /usr/lib target. Load the observed engine file directly so dyld
+            // does not resolve that symlink against the system root.
+            return [root stringByAppendingString:@"/usr/lib/libellekit.dylib"];
         }
     }
     return nil; // This diagnostic targets roothide only, no path guessing.
@@ -44,7 +47,7 @@ int main(void) {
         NSString *path=EnginePath();
         if(!path){fprintf(stderr,"engine-host: bootstrap unresolved\n");return 2;}
         void *handle=dlopen(path.fileSystemRepresentation,RTLD_NOW|RTLD_LOCAL);
-        if(!handle){fprintf(stderr,"engine-host: engine load failed\n");return 3;}
+        if(!handle){const char *error=dlerror();fprintf(stderr,"engine-host: engine load failed: %s\n",error ? error : "unknown dyld error");return 3;}
         typedef void (*Hook)(Class,SEL,IMP,IMP *);
         Hook hook=(Hook)dlsym(handle,"MSHookMessageEx");
         if(!hook){fprintf(stderr,"engine-host: hook symbol absent\n");return 4;}
