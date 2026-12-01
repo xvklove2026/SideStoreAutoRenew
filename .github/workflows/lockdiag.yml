@@ -1,8 +1,8 @@
-name: Build temporary lockdown observer
+name: Build temporary VPN delegate observer
 on:
   push:
-    branches: [main]
-    paths: ['Sources/SRALockdownDiagnostic.m', 'apelin/build-lockdiag.sh', '.github/workflows/lockdiag.yml']
+    branches: ['diagnostic/delegate-check']
+    paths: ['Sources/SRALockdownDiagnostic.m', 'tools/delegate-observer-*.h', 'tools/delegate-observer-adapter.m', 'apelin/build-lockdiag.sh', '.github/workflows/lockdiag.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -47,21 +47,4 @@ jobs:
           name: lockdown-observer-${{ matrix.bootstrap }}
           path: ${{ runner.temp }}/lockdiag-packages/*
           retention-days: 3
-  release:
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          pattern: lockdown-observer-*
-          path: packages
-          merge-multiple: true
-      - name: Publish temporary diagnostic prerelease
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh release create "lockdiag-$GITHUB_RUN_ID" packages/*.deb packages/*.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Temporary lockdown observer 0.1.0" --notes "Independent observational diagnostic package. Keeps SideStore Auto Renew 0.3.4 installed. Logs TCP peer PID metadata for 120 seconds, at most 64 reports; does not alter query results. Installation does not restart lockdownd. Runtime behavior has not been verified. Remove the diagnostic package after collection; stopping logs does not unload the hook." --prerelease
+

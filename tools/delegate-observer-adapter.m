@@ -8,6 +8,10 @@
 #include <mach/mach_time.h>
 #include <stdint.h>
 
+#ifndef SRA_DELEGATE_LOG_SUBSYSTEM
+#define SRA_DELEGATE_LOG_SUBSYSTEM "local.diagnostic.delegate-observer"
+#endif
+
 static SRADelegateInstallation SRADelegateInstallationState;
 static SRADelegateObserver SRADelegateState;
 static os_log_t SRADelegateLog;
@@ -45,7 +49,7 @@ static void SRADelegateHook(id receiver, SEL selector, id argument) {
 BOOL SRADelegateObserverInstall(void);
 BOOL SRADelegateObserverInstall(void) {
     if (!SRADelegateBeginInstall(&SRADelegateInitializationAttempted)) return NO;
-    SRADelegateLog=os_log_create("local.diagnostic.delegate-observer", "delegate-call");
+    SRADelegateLog=os_log_create(SRA_DELEGATE_LOG_SUBSYSTEM, "delegate-call");
     const char *process=getprogname();
     if (!process || strcmp(process,"nesessionmanager")!=0) {
         os_log(SRADelegateLog,"DelegateObserver skipped: wrong process");
