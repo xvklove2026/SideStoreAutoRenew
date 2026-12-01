@@ -3,13 +3,16 @@
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 
 // Resolve only the bootstrap containing this executable; never cache to disk.
 static NSString *EnginePath(void) {
     static const char anchor=0;
     Dl_info info={0};
     if (!dladdr(&anchor,&info) || !info.dli_fname) return nil;
-    NSArray<NSString *> *parts=[@(info.dli_fname) componentsSeparatedByString:@"/"];
+    char resolved[PATH_MAX];
+    if(!realpath(info.dli_fname,resolved))return nil;
+    NSArray<NSString *> *parts=[@(resolved) componentsSeparatedByString:@"/"];
     for(NSUInteger i=0;i<parts.count;i++) {
         if([parts[i] hasPrefix:@".jbroot-"]) {
             NSString *root=[[parts subarrayWithRange:NSMakeRange(0,i+1)] componentsJoinedByString:@"/"];
@@ -42,9 +45,11 @@ static void Observer(id self,SEL cmd,id arg) {
     atomic_fetch_add(&observerCalls,1);
     SRADelegateInvoke(&state,observerOriginal,self,cmd,arg);
 }
-int main(void) {
+int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        NSString *path=EnginePath();
+        if(argc>2)return 2;
+        NSString *path=argc==2 ? [NSString stringWithUTF8String:argv[1]] : EnginePath();
+        if(path && !path.isAbsolutePath)return 2;
         if(!path){fprintf(stderr,"engine-host: bootstrap unresolved\n");return 2;}
         void *handle=dlopen(path.fileSystemRepresentation,RTLD_NOW|RTLD_LOCAL);
         if(!handle){const char *error=dlerror();fprintf(stderr,"engine-host: engine load failed: %s\n",error ? error : "unknown dyld error");return 3;}
