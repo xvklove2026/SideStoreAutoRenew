@@ -5,7 +5,7 @@ on:
     paths: ['tools/delegate-observer-*', 'tools/check-delegate-observer.sh', '.github/workflows/delegate-check.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   core:
     runs-on: macos-15-intel
@@ -22,6 +22,21 @@ jobs:
           mkdir -p engine-host-output
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror -framework Foundation tools/delegate-observer-engine-host.m -o engine-host-output/delegate-engine-host
           shasum -a 256 engine-host-output/delegate-engine-host > engine-host-output/delegate-engine-host.sha256
+      - name: Export unsigned host to diagnostic branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p tools/cloud-engine-host
+          cp engine-host-output/delegate-engine-host tools/cloud-engine-host/delegate-engine-host
+          cp engine-host-output/delegate-engine-host.sha256 tools/cloud-engine-host/delegate-engine-host.sha256
+          git add tools/cloud-engine-host/delegate-engine-host tools/cloud-engine-host/delegate-engine-host.sha256
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Export isolated engine host for device test"
+          git push origin HEAD:${GITHUB_REF_NAME}
       - name: Retain unsigned diagnostic for device signing
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
