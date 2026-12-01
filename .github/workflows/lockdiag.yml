@@ -5,7 +5,7 @@ on:
     paths: ['Sources/SRALockdownDiagnostic.m', 'tools/delegate-observer-*.h', 'tools/delegate-observer-adapter.m', 'apelin/build-lockdiag.sh', '.github/workflows/lockdiag.yml']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: macos-15-intel
@@ -42,6 +42,25 @@ jobs:
             dpkg-deb --contents "$package"
             shasum -a 256 "$package" > "$package.sha256"
           done
+      - name: Export compiled roothide library for local Apelin packaging
+        if: matrix.bootstrap == 'roothide'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tools/cloud-vpn-observer
+          for arch in arm64 arm64e; do
+            xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -framework Foundation -fvisibility=hidden -Wall -Wextra -Werror -Os -dynamiclib "-DAPELIN_BUILD_ID=\"$GITHUB_SHA-$GITHUB_RUN_ID\"" Sources/SRALockdownDiagnostic.m -L Vendor/roothide -lsubstrate -install_name @rpath/SRALockdownDiagnostic.dylib -o "$RUNNER_TEMP/observer-$arch.dylib"
+          done
+          lipo -create "$RUNNER_TEMP/observer-arm64.dylib" "$RUNNER_TEMP/observer-arm64e.dylib" -output tools/cloud-vpn-observer/SRALockdownDiagnostic.dylib
+          cd tools/cloud-vpn-observer
+          shasum -a 256 SRALockdownDiagnostic.dylib > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA-$GITHUB_RUN_ID" > build-id.txt
+          cd ../..
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add tools/cloud-vpn-observer
+          git commit -m 'Export compiled VPN observer for local packaging'
+          git push origin HEAD:${GITHUB_REF_NAME}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: lockdown-observer-${{ matrix.bootstrap }}
