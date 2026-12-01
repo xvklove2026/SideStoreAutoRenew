@@ -134,6 +134,65 @@ static void DelayedResultEngine(Class cls,SEL sel,IMP replacement,IMP *result) {
     });
     *result=local;
 }
+// Deterministic competing-installer interleavings, not a stress test or fix.
+static SRADelegateInstallation raceInstallations[2];
+static SRADelegateOriginal racePrior[2];
+static Class raceClasses[2];
+static id raceHost;
+static unsigned raceMode,raceBase[2],raceThird[2],raceObserver[2],raceErrors;
+static void RaceBase(id receiver,SEL selector,id argument) {
+    if(receiver!=raceHost || selector!=@selector(setDelegateInterfaceName:) ||
+       argument!=expectedArgument || errno!=EAGAIN)raceErrors++;
+    raceBase[raceMode]++;errno=ECONNREFUSED;
+}
+static void RaceThird(id receiver,SEL selector,id argument) {
+    raceThird[raceMode]++;racePrior[raceMode](receiver,selector,argument);
+}
+static void RaceObserver(id receiver,SEL selector,id argument) {
+    raceObserver[raceMode]++;
+    SRADelegateLoadOriginal(&raceInstallations[raceMode])(receiver,selector,argument);
+}
+static void RaceCall(void) {
+    errno=EAGAIN;[raceHost setDelegateInterfaceName:expectedArgument];
+    if(errno!=ECONNREFUSED)raceErrors++;
+}
+static void RaceEngine(Class cls,SEL selector,IMP replacement,IMP *result) {
+    IMP prior=NULL,local=NULL;
+    if(raceMode==0) {
+        // Our wrapper has already published base. B installs before our engine.
+        realEngine(cls,selector,(IMP)RaceThird,&prior);
+        racePrior[0]=(SRADelegateOriginal)prior;
+        if(!prior){raceErrors++;return;}
+        realEngine(cls,selector,replacement,&local);
+        if(local!=(IMP)RaceThird)raceErrors++;
+    } else {
+        // B installs after our replacement but before our result publication.
+        realEngine(cls,selector,replacement,&local);
+        realEngine(cls,selector,(IMP)RaceThird,&prior);
+        racePrior[1]=(SRADelegateOriginal)prior;
+        if(prior!=replacement){raceErrors++;return;}
+    }
+    // Invoke while shared original still holds the pre-engine snapshot.
+    RaceCall();
+    if(raceBase[raceMode]!=1 || raceObserver[raceMode]!=1 ||
+       raceThird[raceMode]!=(raceMode==0 ? 0u : 1u))raceErrors++;
+    *result=local;
+}
+static BOOL RaceScenarios(void) {
+    for(unsigned mode=0;mode<2;mode++) {
+        raceMode=mode;
+        Class cls=objc_allocateClassPair([NSObject class],mode==0 ? "SRARaceBefore" : "SRARaceAfter",0);
+        if(!cls || !class_addMethod(cls,@selector(setDelegateInterfaceName:),(IMP)RaceBase,"v@:@"))return NO;
+        objc_registerClassPair(cls);raceClasses[mode]=cls;raceHost=[cls new];
+        if(!SRADelegateInstall(&raceInstallations[mode],RaceEngine,cls,@selector(setDelegateInterfaceName:),(IMP)RaceObserver))return NO;
+        RaceCall();
+        BOOL intact=raceBase[mode]==2 && raceObserver[mode]==2 && raceThird[mode]==(mode==0 ? 1u : 2u);
+        if(!intact)raceErrors++;
+        printf("competition-fixture mode=%u base=%u observer=%u third=%u earlyThirdSkipped=%u finalCountsExpected=%d\n",mode,raceBase[mode],raceObserver[mode],raceThird[mode],mode==0 ? 1u : 0u,intact);
+    }
+    printf("competition-fixture errors=%u controlledInterleavings=2 concurrentStress=0 systemTargets=0\n",raceErrors);
+    return raceErrors==0;
+}
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if(argc>2)return 2;
@@ -169,6 +228,7 @@ int main(int argc, const char *argv[]) {
         BOOL passed=(b==16004 && p==16001 && o==16004 && e==0 && entries==32 && returns==32 && missingEngineCalls==3 && atomic_load(&contextEntries)==32 && atomic_load(&contextReturns)==32);
         printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 delayedPublicationTested=1 synchronousReentryTested=1 failureFixtures=3 engineExceptionPropagationTested=1 failureEngineCalls=%u engineInternalWindowTested=0 competingInstallerTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns,missingEngineCalls);
         printf("context-events entries=%u returns=%u receiverAndSelectorChecked=1\n",atomic_load(&contextEntries),atomic_load(&contextReturns));
+        passed=RaceScenarios() && passed;
         // Do not dlclose a hook engine with active trampolines. Process exit retires this host.
         return passed ? 0 : 1;
     }
