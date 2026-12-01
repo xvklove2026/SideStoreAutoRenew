@@ -15,7 +15,7 @@ typedef struct {
 // callbacks never read storage that the engine writes non-atomically.
 static inline BOOL SRADelegateInstall(SRADelegateInstallation *state,
     SRADelegateEngine engine, Class cls, SEL selector, IMP replacement) {
-    if (!engine || !cls || !replacement) return NO;
+    if (!engine || !cls || !replacement || !atomic_is_lock_free(&state->original)) return NO;
     Method method=class_getInstanceMethod(cls,selector);
     if (!SRADelegateMethodMatches(method)) return NO;
     if (!SRADelegateBeginInstall(&state->attempted)) return NO;
