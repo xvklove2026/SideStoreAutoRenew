@@ -37,6 +37,7 @@ static void TestEvent(unsigned ticket, BOOL returning, const char *kind) {
 }
 static SRADelegateOriginal baseOriginal;
 static SRADelegateInstallation installation;
+static SRADelegateInstallation failedInstallation;
 static SRADelegateEngine realEngine;
 static id testHost;
 static SRADelegateObserver state;
@@ -57,6 +58,35 @@ static void Prior(id self,SEL cmd,id arg) {
 static void Observer(id self,SEL cmd,id arg) {
     atomic_fetch_add(&observerCalls,1);
     SRADelegateInvoke(&state,SRADelegateLoadOriginal(&installation),self,cmd,arg);
+}
+static unsigned missingEngineCalls;
+static void MissingResultEngine(Class cls,SEL sel,IMP replacement,IMP *result) {
+    missingEngineCalls++;
+    IMP ignored=NULL;
+    realEngine(cls,sel,replacement,&ignored);
+    *result=NULL;
+}
+@interface SRAEngineFailureHost : NSObject
+- (void)setDelegateInterfaceName:(id)value;
+@end
+@implementation SRAEngineFailureHost
+- (void)setDelegateInterfaceName:(id)value {
+    if(value!=expectedArgument || errno!=EAGAIN)atomic_fetch_add(&badCalls,1);
+    atomic_fetch_add(&baseCalls,1);errno=ECONNREFUSED;
+}
+@end
+static void FailureObserver(id self,SEL cmd,id arg) {
+    atomic_fetch_add(&observerCalls,1);
+    SRADelegateInvoke(&state,SRADelegateLoadOriginal(&failedInstallation),self,cmd,arg);
+}
+static void FailureScenario(Class cls) {
+    SEL sel=@selector(setDelegateInterfaceName:);
+    if(SRADelegateInstall(&failedInstallation,MissingResultEngine,cls,sel,(IMP)FailureObserver))
+        atomic_fetch_add(&badCalls,1);
+    if(SRADelegateInstall(&failedInstallation,MissingResultEngine,cls,sel,(IMP)FailureObserver))
+        atomic_fetch_add(&badCalls,1);
+    errno=EAGAIN;[(id)[cls new] setDelegateInterfaceName:expectedArgument];
+    if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
 }
 static void DelayedResultEngine(Class cls,SEL sel,IMP replacement,IMP *result) {
     IMP local=NULL;
@@ -104,10 +134,11 @@ int main(int argc, const char *argv[]) {
                 if(errno!=ECONNREFUSED)atomic_fetch_add(&badCalls,1);
             }}
         });
+        FailureScenario([SRAEngineFailureHost class]);
         unsigned b=atomic_load(&baseCalls),p=atomic_load(&priorCalls),o=atomic_load(&observerCalls),e=atomic_load(&badCalls);
         unsigned entries=atomic_load(&entryEvents),returns=atomic_load(&returnEvents);
-        BOOL passed=(b==16001 && p==16001 && o==16001 && e==0 && entries==32 && returns==32);
-        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 delayedPublicationTested=1 synchronousReentryTested=1 engineInternalWindowTested=0 competingInstallerTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns);
+        BOOL passed=(b==16002 && p==16001 && o==16002 && e==0 && entries==32 && returns==32 && missingEngineCalls==1);
+        printf("engine-host passed=%d base=%u prior=%u observer=%u errors=%u entries=%u returns=%u nonNilArgument=1 delayedPublicationTested=1 synchronousReentryTested=1 missingResultFallbackTested=1 missingEngineCalls=%u engineInternalWindowTested=0 competingInstallerTested=0 systemTargets=0\n",passed,b,p,o,e,entries,returns,missingEngineCalls);
         // Do not dlclose a hook engine with active trampolines. Process exit retires this host.
         return passed ? 0 : 1;
     }
