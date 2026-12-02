@@ -36,6 +36,12 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p engine-host-output
+          for arch in arm64 arm64e; do
+            xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -fobjc-arc -fblocks -std=gnu11 -Wall -Wextra -Werror -framework Foundation -fvisibility=hidden -dynamiclib "-DAPELIN_BUILD_ID=\"$GITHUB_SHA-$GITHUB_RUN_ID\"" tools/utun-boundary-snapshot-entry.m -install_name @rpath/SRALockdownDiagnostic.dylib -o "engine-host-output/utun-snapshot-$arch.dylib"
+          done
+          lipo -create engine-host-output/utun-snapshot-arm64.dylib engine-host-output/utun-snapshot-arm64e.dylib -output engine-host-output/utun-snapshot.dylib
+          shasum -a 256 engine-host-output/utun-snapshot.dylib > engine-host-output/utun-snapshot.sha256
+          printf '%s\n' "$GITHUB_SHA-$GITHUB_RUN_ID" > engine-host-output/utun-snapshot-build-id.txt
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -std=gnu11 -Wall -Wextra -Werror tools/utun-boundary-adapter-tests.m -o engine-host-output/utun-boundary-host
           shasum -a 256 engine-host-output/utun-boundary-host > engine-host-output/utun-boundary-host.sha256
           xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror -framework Foundation tools/delegate-observer-engine-host.m -o engine-host-output/delegate-engine-host
@@ -55,6 +61,10 @@ jobs:
           cp engine-host-output/delegate-engine-host.sha256 tools/cloud-engine-host/delegate-engine-host.sha256
           cp engine-host-output/delegate-log-host tools/cloud-engine-host/delegate-log-host
           cp engine-host-output/delegate-log-host.sha256 tools/cloud-engine-host/delegate-log-host.sha256
+          cp engine-host-output/utun-snapshot.dylib tools/cloud-engine-host/utun-snapshot.dylib
+          cp engine-host-output/utun-snapshot.sha256 tools/cloud-engine-host/utun-snapshot.sha256
+          cp engine-host-output/utun-snapshot-build-id.txt tools/cloud-engine-host/utun-snapshot-build-id.txt
+          git add tools/cloud-engine-host/utun-snapshot.dylib tools/cloud-engine-host/utun-snapshot.sha256 tools/cloud-engine-host/utun-snapshot-build-id.txt
           cp engine-host-output/utun-boundary-host tools/cloud-engine-host/utun-boundary-host
           cp engine-host-output/utun-boundary-host.sha256 tools/cloud-engine-host/utun-boundary-host.sha256
           git add tools/cloud-engine-host/utun-boundary-host tools/cloud-engine-host/utun-boundary-host.sha256
