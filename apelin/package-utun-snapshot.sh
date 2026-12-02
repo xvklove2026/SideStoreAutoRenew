@@ -23,7 +23,7 @@ PLIST
 cat > "${stage:?}/DEBIAN/control" <<CONTROL
 Package: com.xx.autosidestore.lockdiag
 Name: SideStore Utun Snapshot (Temporary)
-Version: 0.3.1
+Version: 0.3.2
 Architecture: $APELIN_ARCHITECTURE
 Description: Up to eight serialized read-only current-process utun GET snapshots; no hooks or interface writes.
 Maintainer: xx

@@ -31,7 +31,7 @@ __attribute__((constructor)) static void SRAUtunSnapshotStart(void) {
     for (unsigned i = 0; i < 6; ++i) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)i * 5 * NSEC_PER_SEC), SRASnapshotQueue, ^{
             os_log(SRASnapshotLog, "ApelinLoaded %{public}s boundedMarker=1 readOnly=1", APELIN_BUILD_ID);
-            if (i == 0) SRASnapshotRequest();
+            SRASnapshotRequest();
         });
     }
 }
