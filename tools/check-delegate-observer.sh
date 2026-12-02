@@ -11,7 +11,10 @@ check_dir="$(mktemp -d "${TMPDIR:?}sra-delegate-check.XXXXXX")"
 trap 'rm -rf -- "${check_dir:?}"' EXIT
 xcrun --sdk macosx clang -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror -framework Foundation tools/delegate-observer-tests.m -o "$check_dir/host-tests"
 "$check_dir/host-tests"
+xcrun --sdk macosx clang -std=gnu11 -Wall -Wextra -Werror tools/utun-boundary-tests.c -o "$check_dir/utun-boundary-tests"
+"$check_dir/utun-boundary-tests"
 for arch in arm64 arm64e; do
+  xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -std=gnu11 -Wall -Wextra -Werror -c tools/utun-boundary-adapter.m -o "$check_dir/utun-boundary-$arch.o"
   xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror '-DAPELIN_BUILD_ID="compile-check"' -c Sources/SRALockdownDiagnostic.m -o "$check_dir/diagnostic-$arch.o"
   xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror -c tools/delegate-observer-adapter.m -o "$check_dir/adapter-$arch.o"
   xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror -framework Foundation tools/delegate-observer-tests.m -o "$check_dir/ios-tests-$arch"

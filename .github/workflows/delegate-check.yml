@@ -2,7 +2,7 @@ name: Validate delegate observer core (no installation)
 on:
   push:
     branches: ['diagnostic/delegate-check']
-    paths: ['tools/delegate-observer-*', 'tools/check-delegate-observer.sh', '.github/workflows/delegate-check.yml']
+    paths: ['tools/utun-boundary-*', 'tools/delegate-observer-*', 'tools/check-delegate-observer.sh', '.github/workflows/delegate-check.yml']
   workflow_dispatch:
 permissions:
   contents: write
