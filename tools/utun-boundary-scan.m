@@ -9,14 +9,15 @@
 int SRAUtunScanCurrentProcess(void);
 int SRAUtunScanCurrentProcess(void) {
     int incoming = errno;
+    os_log_t log = os_log_create("com.xx.autosidestore.lockdiag", "utun-snapshot");
     const int capacity = 65536;
     struct proc_fdinfo *fds = calloc(1, capacity);
     if (!fds) { errno = incoming; return -1; }
     int count = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, capacity);
     if (count <= 0 || count >= capacity || count % sizeof(*fds)) {
+        os_log_error(log, "UtunSnapshotError stage=list count=%d errno=%d", count, errno);
         free(fds); errno = incoming; return -1;
     }
-    os_log_t log = os_log_create("com.xx.autosidestore.lockdiag", "utun-snapshot");
     unsigned matches = 0, candidates = 0, invalid = 0;
     for (size_t i = 0; i < (size_t)count / sizeof(*fds); i++) {
         if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
