@@ -1,0 +1,6 @@
+delegate-core failures=0 sequentialScenarios=9 signatureChecks=4 parallelCalls=8000 contextCalls=8001 contextNested=1 objcDispatchChain=1 installAdmissionAttempts=64 substrateInstallationTested=0
+utun-boundary: 16 scenarios passed; no real socket calls or writes
+tools/utun-boundary-adapter.m:3:10: fatal error: 'sys/kern_control.h' file not found
+    3 | #include <sys/kern_control.h>
+      |          ^~~~~~~~~~~~~~~~~~~~
+1 error generated.
