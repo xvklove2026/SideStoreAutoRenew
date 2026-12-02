@@ -16,20 +16,31 @@ int SRAUtunScanCurrentProcess(void) {
         free(fds); errno = incoming; return -1;
     }
     unsigned matches = 0, candidates = 0, invalid = 0;
+    unsigned sockets = 0, readFailures = 0, controls = 0;
+    int firstReadError = 0, firstReadSize = 0;
     for (size_t i = 0; i < (size_t)count / sizeof(*fds); i++) {
         if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
         struct socket_fdinfo info = {0};
         int fd = (int)fds[i].proc_fd;
+        ++sockets;
+        errno = 0;
         int got = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info));
-        if (got != sizeof(info) || info.psi.soi_kind != SOCKINFO_KERN_CTL || info.psi.soi_family != AF_SYSTEM) continue;
-        if (strcmp(info.psi.soi_proto.kern_ctl.kcsi_name, "com.apple.net.utun_control")) continue;
+        if (got != sizeof(info)) {
+            if (!readFailures) { firstReadError = errno; firstReadSize = got; }
+            ++readFailures;
+            continue;
+        }
+        if (info.psi.soi_kind != SOCKINFO_KERN_CTL || info.psi.soi_family != AF_SYSTEM) continue;
+        ++controls;
+        const char expected[] = "com.apple.net.utun_control";
+        if (memcmp(info.psi.soi_proto.kern_ctl.kcsi_name, expected, sizeof(expected))) continue;
         ++candidates;
         SRAUtunIdentity identity = SRABoundaryInspect(fd);
         if (!identity.valid) { ++invalid; continue; }
         ++matches;
         os_log(log, "UtunSnapshot pid=%d fd=%d interface=%{public}s index=%u control=%u unit=%u profileAttributed=0 readOnly=1", getpid(), fd, identity.name, identity.index, identity.control, identity.unit);
     }
-    os_log(log, "UtunSnapshotSummary pid=%d fdCount=%u candidates=%u valid=%u invalid=%u readOnly=1", getpid(), (unsigned)((size_t)count / sizeof(*fds)), candidates, matches, invalid);
+    os_log(log, "UtunSnapshotSummary pid=%d fdCount=%u sockets=%u readFailures=%u firstReadSize=%d firstReadErrno=%d controls=%u candidates=%u valid=%u invalid=%u readOnly=1", getpid(), (unsigned)((size_t)count / sizeof(*fds)), sockets, readFailures, firstReadSize, firstReadError, controls, candidates, matches, invalid);
     free(fds); errno = incoming; return (int)matches;
 }
 #ifdef SRA_UTUN_SCAN_HOST
