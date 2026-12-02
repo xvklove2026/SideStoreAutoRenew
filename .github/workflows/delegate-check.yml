@@ -14,7 +14,23 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Run host behavior tests and compile both iOS architectures
         shell: bash
-        run: sh tools/check-delegate-observer.sh
+        run: |
+          set -o pipefail
+          sh tools/check-delegate-observer.sh 2>&1 | tee boundary-check.log
+      - name: Export compiler diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f boundary-check.log || exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p tools/cloud-boundary-check
+          cp boundary-check.log tools/cloud-boundary-check/latest.log
+          git add tools/cloud-boundary-check/latest.log
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Export boundary compiler diagnostics"
+          git push origin HEAD:${GITHUB_REF_NAME}
       - name: Compile isolated on-device engine host (unsigned)
         shell: bash
         run: |
