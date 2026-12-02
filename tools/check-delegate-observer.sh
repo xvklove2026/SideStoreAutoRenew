@@ -13,6 +13,8 @@ xcrun --sdk macosx clang -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall 
 "$check_dir/host-tests"
 xcrun --sdk macosx clang -std=gnu11 -Wall -Wextra -Werror tools/utun-boundary-tests.c -o "$check_dir/utun-boundary-tests"
 "$check_dir/utun-boundary-tests"
+xcrun --sdk macosx clang -std=gnu11 -Wall -Wextra -Werror tools/utun-boundary-adapter-tests.m -o "$check_dir/utun-adapter-tests"
+"$check_dir/utun-adapter-tests"
 for arch in arm64 arm64e; do
   xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -std=gnu11 -Wall -Wextra -Werror -c tools/utun-boundary-adapter.m -o "$check_dir/utun-boundary-$arch.o"
   xcrun --sdk iphoneos clang -arch "$arch" -miphoneos-version-min=16.0 -fobjc-arc -fblocks -fobjc-exceptions -std=gnu11 -Wall -Wextra -Werror '-DAPELIN_BUILD_ID="compile-check"' -c Sources/SRALockdownDiagnostic.m -o "$check_dir/diagnostic-$arch.o"
