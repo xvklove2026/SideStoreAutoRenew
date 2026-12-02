@@ -4,9 +4,6 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-// Caller schedules off the main thread. This scans only the current process.
-// Metadata snapshots are not fd ownership or VPN profile attribution.
-int SRAUtunScanCurrentProcess(void);
 int SRAUtunScanCurrentProcess(void) {
     int incoming = errno;
     os_log_t log = os_log_create("com.xx.autosidestore.lockdiag", "utun-snapshot");
@@ -24,19 +21,15 @@ int SRAUtunScanCurrentProcess(void) {
         struct socket_fdinfo info = {0};
         int fd = (int)fds[i].proc_fd;
         int got = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &info, sizeof(info));
-        if (got != sizeof(info) || info.psi.soi_kind != 6 || info.psi.soi_family != AF_SYSTEM) continue;
-        // proc_info kern_ctl_info: six u32 fields followed by controller name.
-        const char expected[] = "com.apple.net.utun_control";
-        char name[sizeof(expected)] = {0};
-        memcpy(name, (const char *)&info.psi.soi_proto + 6 * sizeof(uint32_t), sizeof(name));
-        if (memcmp(name, expected, sizeof(expected))) continue;
+        if (got != sizeof(info) || info.psi.soi_kind != SOCKINFO_KERN_CTL || info.psi.soi_family != AF_SYSTEM) continue;
+        if (strcmp(info.psi.soi_proto.kern_ctl.kcsi_name, "com.apple.net.utun_control")) continue;
         ++candidates;
         SRAUtunIdentity identity = SRABoundaryInspect(fd);
         if (!identity.valid) { ++invalid; continue; }
         ++matches;
         os_log(log, "UtunSnapshot pid=%d fd=%d interface=%{public}s index=%u control=%u unit=%u profileAttributed=0 readOnly=1", getpid(), fd, identity.name, identity.index, identity.control, identity.unit);
     }
-    os_log(log, "UtunSnapshotSummary pid=%d candidates=%u valid=%u invalid=%u readOnly=1", getpid(), candidates, matches, invalid);
+    os_log(log, "UtunSnapshotSummary pid=%d fdCount=%u candidates=%u valid=%u invalid=%u readOnly=1", getpid(), (unsigned)((size_t)count / sizeof(*fds)), candidates, matches, invalid);
     free(fds); errno = incoming; return (int)matches;
 }
 #ifdef SRA_UTUN_SCAN_HOST

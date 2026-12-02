@@ -9,6 +9,7 @@ extern int proc_pidfdinfo(int, int, int, void *, int);
 #define PROC_PIDFDSOCKETINFO 3
 #define PROX_FDTYPE_SOCKET 2
 #define SOCKINFO_TCP 2
+#define SOCKINFO_KERN_CTL 6
 struct proc_fdinfo { int32_t proc_fd; uint32_t proc_fdtype; };
 struct probe_fileinfo { uint32_t flags, status; int64_t offset; int32_t type; uint32_t guard; };
 struct probe_stat { uint64_t storage[17]; };
@@ -30,6 +31,11 @@ struct probe_sockbuf {
     uint32_t sbi_cc, sbi_hiwat, mbcnt, mbmax, lowat;
     int16_t flags, timeo;
 };
+struct probe_kern_ctl_info {
+    uint32_t kcsi_id, kcsi_reg_unit, kcsi_flags, kcsi_recvbufsize, kcsi_sendbufsize, kcsi_unit;
+    char kcsi_name[96];
+};
+struct probe_kernel_event_info { uint32_t vendor, class_code, subclass; };
 struct socket_info {
     struct probe_stat stat;
     uint64_t opaque_socket, opaque_pcb;
@@ -38,9 +44,10 @@ struct socket_info {
     uint16_t soi_error; uint32_t oobmark;
     struct probe_sockbuf soi_rcv, soi_snd;
     int soi_kind; uint32_t reserved;
-    union { struct tcp_sockinfo pri_tcp; uint64_t unix_storage[66]; } soi_proto;
+    union { struct tcp_sockinfo pri_tcp; struct probe_kernel_event_info kern_event; struct probe_kern_ctl_info kern_ctl; uint64_t unix_storage[66]; } soi_proto;
 };
 struct socket_fdinfo { struct probe_fileinfo pfi; struct socket_info psi; };
+_Static_assert(sizeof(struct probe_kern_ctl_info) == 120, "Darwin kern_ctl_info ABI");
 _Static_assert(sizeof(struct in_sockinfo) == 80, "Darwin in_sockinfo ABI");
 _Static_assert(sizeof(struct tcp_sockinfo) == 120, "Darwin tcp_sockinfo ABI");
 _Static_assert(__builtin_offsetof(struct socket_info, soi_proto) == 240, "Darwin socket union offset");
