@@ -1,2 +1,3 @@
 delegate-core failures=0 sequentialScenarios=9 signatureChecks=4 parallelCalls=8000 contextCalls=8001 contextNested=1 objcDispatchChain=1 installAdmissionAttempts=64 substrateInstallationTested=0
 utun-boundary: 16 scenarios passed; no real socket calls or writes
+utun-adapter: 14 identity scenarios and 14 exact-adapter invocations passed; realSocketCalls=0 writes=0
