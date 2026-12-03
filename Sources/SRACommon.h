@@ -10,6 +10,7 @@
 #define SRA_MANUAL SRA_DOMAIN "/manual"
 #define SRA_DIAGNOSTIC SRA_DOMAIN "/diagnostic"
 #define SRA_PHASE SRA_DOMAIN "/phase"
+#define SRA_MODE SRA_DOMAIN "/mode"
 
 // Separate from legacy connection diagnostics: high 32 bits response code,
 // low 32 bits refresh phase. No account or pairing data is transmitted.
@@ -25,11 +26,15 @@ typedef NS_ENUM(uint32_t, SRARefreshPhase) {
     SRARefreshPhaseUnrecognizedResponse,
     SRARefreshPhaseLaunchWaiting,
     SRARefreshPhaseLaunchTimedOut,
-    SRARefreshPhaseUIInvoked
+    SRARefreshPhaseUIInvoked,
+    SRARefreshPhaseSilentInvoked,
+    SRARefreshPhaseSilentFetchReturned
 };
 static inline NSString *SRARefreshPhaseText(uint32_t phase) {
     switch (phase) {
-        case SRARefreshPhaseLaunchWaiting: return @"等待 SideStore 前台稳定 12 秒（不代表设备通道已就绪）";
+        case SRARefreshPhaseSilentInvoked: return @"已调用系统后台 fetch；需开启 SideStore 自身后台刷新，续签结果待核对";
+        case SRARefreshPhaseSilentFetchReturned: return @"后台 fetch 已返回（可能仅更新源），尚未确认续签完成";
+        case SRARefreshPhaseLaunchWaiting: return @"等待 SideStore 接收；前台模式需稳定 12 秒";
         case SRARefreshPhaseLaunchTimedOut: return @"60 秒内未获得稳定前台，未调用刷新接口";
         case SRARefreshPhaseReceived: return @"SideStore 已收到请求";
         case SRARefreshPhaseConfirming: return @"已调用确认接口，等待回调";
@@ -118,7 +123,7 @@ static inline NSDate *SRAScheduledDate(NSDate *now, NSInteger direction, BOOL in
 }
 static inline NSString *SRAStatusText(uint64_t status) {
     switch (status) {
-        case SRAStatusRequested: return @"已请求打开 SideStore，等待插件响应";
+        case SRAStatusRequested: return @"已请求启动 SideStore，等待插件响应";
         case SRAStatusRunning: return @"SideStore 正在处理续签请求，具体进度见阶段诊断";
         case SRAStatusResponseSuccess: return @"SideStore 返回成功；请到我的应用核对签名有效期";
         case SRAStatusFailure: return @"SideStore 返回失败，请检查其错误提示、登录和配对文件";

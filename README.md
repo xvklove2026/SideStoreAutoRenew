@@ -1,5 +1,13 @@
 # SideStore 自动续签（开发中）
 
+## 实验候选：0.3.14~silent1
+
+新增默认关闭的“不弹出 SideStore”开关。SpringBoard 按 URL scheme 解析唯一 SideStore 安装标识，尝试 `launchApplicationWithIdentifier:suspended:` 后台启动；不支持或启动失败时记录失败，不回退前台。应用内改走 `application:performFetchWithCompletionHandler:`，保留有限后台任务和请求去重。静默模式与请求时间戳关联，不从 SideStore 跨沙盒读取插件开关。
+
+该入口在本机安装版二进制中存在，但调用兼容性与后台启动尚未实测。它遵循 SideStore 自身后台刷新设置及应用筛选策略，不保证执行 Refresh All；需先在 SideStore 开启后台刷新。公开 develop 源码中的 fetch 回调可能仅代表源更新结束，因此候选从不据此报告续签成功，也没有接入真实续签完成回调。超时或后台预算耗尽后标为未确认。
+
+本地 `sh -n apelin/build.sh` 通过，Foundation 已解析设置 plist。`apelin_project_build` 停在 SDKROOT 缺失，未进入编译；当前无已注册工具链和 SDK，所列工具链均要求设备缺少的 FEAT_LRCPC。尚未云编译、安装、测试或发布。待验证：后台冷/热启动不抢前台、实际签名续期、超时与并发，以及关闭静默模式后的前台流程回归。
+
 ## 正式版：0.3.13（2026-12-03）
 
 刷新请求改为在前台寻找 `MyAppsViewController`，切到“我的 App”并调用其 `refreshAllApps:` 动作，绕开旧 Intent 返回 code 5 后停止的路径。页面尚未就绪时最多等待 60 秒，保留请求去重和执行超时。新增“UI 动作已调用”阶段；该动作没有对插件暴露完成回调，因此插件不据此报告续签成功。

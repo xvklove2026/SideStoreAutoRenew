@@ -124,7 +124,8 @@
     [self presentViewController:navigation animated:YES completion:nil];
 }
 - (void)runNow {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"立即续签" message:@"将打开 SideStore 并调用原生刷新全部流程。仍需有效的 SideStore 账号、配对文件及可用的连接配置；执行后可刷新查看阶段诊断。" preferredStyle:UIAlertControllerStyleAlert];
+    NSString *message = [SRARead(@"silentMode", @NO) boolValue] ? @"将尝试后台唤起 SideStore，不切换界面。需开启 SideStore 自身后台刷新；其原生策略可能跳过尚未到期的 App。请核对日志和有效期；失败不会自动弹出 SideStore。" : @"将打开 SideStore 并调用原生刷新全部流程。仍需有效的 SideStore 账号、配对文件及可用的连接配置；执行后可刷新查看阶段诊断。";
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"立即续签" message:message preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"执行" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) { notify_post(SRA_MANUAL); }]];
     [self presentViewController:alert animated:YES completion:nil];

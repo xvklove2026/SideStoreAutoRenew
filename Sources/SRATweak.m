@@ -8,7 +8,14 @@
 
 // Enable the Wi-Fi relay while preserving SideStore's native cellular classification.
 static const BOOL SRANativeTransportTrial = NO;
-static int SRARequestToken, SRAStatusToken, SRADiagnosticToken, SRAPhaseToken;
+static int SRARequestToken, SRAStatusToken, SRADiagnosticToken, SRAPhaseToken, SRAModeToken;
+static BOOL SRASilentRequest(void) {
+    uint64_t mode = 0;
+    notify_get_state(SRAModeToken, &mode);
+    uint64_t request = 0;
+    notify_get_state(SRARequestToken, &request);
+    return request != 0 && mode == request;
+}
 static void SRAPublishPhase(SRARefreshPhase phase, NSInteger code) {
     uint64_t value = ((uint64_t)(uint32_t)(int32_t)code << 32) | phase;
     notify_set_state(SRAPhaseToken, value);
@@ -109,6 +116,58 @@ static void SRAHandleRequest(void) {
         SRAPublishPhase(SRARefreshPhaseLaunchWaiting, -1);
     }
     UIApplication *application = UIApplication.sharedApplication;
+    if (SRASilentRequest()) {
+        if (!application.delegate) {
+            if (uptime - SRAWaitStarted < 20.0) { SRARetryAfterLaunch(); return; }
+            SRAHandled = request;
+            [NSUserDefaults.standardUserDefaults setObject:@(request) forKey:@"SRAAutoRenew.lastRequest"];
+            SRAPublishPhase(SRARefreshPhaseUnsupported, -1);
+            SRAReport(SRAStatusUnsupported);
+            return;
+        }
+        SEL fetch = @selector(application:performFetchWithCompletionHandler:);
+        if (![application.delegate respondsToSelector:fetch]) {
+            SRAHandled = request;
+            [NSUserDefaults.standardUserDefaults setObject:@(request) forKey:@"SRAAutoRenew.lastRequest"];
+            SRAPublishPhase(SRARefreshPhaseUnsupported, -1);
+            SRAReport(SRAStatusUnsupported);
+            return;
+        }
+        SRAHandled = request;
+        [NSUserDefaults.standardUserDefaults setObject:@(request) forKey:@"SRAAutoRenew.lastRequest"];
+        SRAActiveRequest = request;
+        SRABusy = YES;
+        SRAReport(SRAStatusRunning);
+        SRABackground = [application beginBackgroundTaskWithName:@"SRASilentFetch" expirationHandler:^{
+            if (SRABusy && SRAActiveRequest == request) {
+                SRAPublishPhase(SRARefreshPhaseTimedOut, -1);
+                SRAFinish(SRAStatusUnconfirmed);
+            }
+        }];
+        if (SRABackground == UIBackgroundTaskInvalid) {
+            SRAPublishPhase(SRARefreshPhaseTimedOut, -1);
+            SRAFinish(SRAStatusUnconfirmed);
+            return;
+        }
+        SRAPublishPhase(SRARefreshPhaseSilentInvoked, -1);
+        os_log(SRALog(), "Silent background fetch invoked state=%ld build=%{public}s", (long)application.applicationState, APELIN_BUILD_ID);
+        [application.delegate application:application performFetchWithCompletionHandler:^(UIBackgroundFetchResult result) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!SRABusy || SRAActiveRequest != request) return;
+                // SideStore calls this for source fetching, before app renewal finishes.
+                // Keep the background budget until expiration/deadline; never claim renewal success.
+                SRAPublishPhase(SRARefreshPhaseSilentFetchReturned, result);
+                os_log(SRALog(), "Silent fetch callback=%ld is not renewal completion build=%{public}s", (long)result, APELIN_BUILD_ID);
+            });
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (SRABusy && SRAActiveRequest == request) {
+                SRAPublishPhase(SRARefreshPhaseTimedOut, -1);
+                SRAFinish(SRAStatusUnconfirmed);
+            }
+        });
+        return;
+    }
     BOOL active = application.applicationState == UIApplicationStateActive;
     if (active && SRAForegroundSince == 0) SRAForegroundSince = uptime;
     if (!active) SRAForegroundSince = 0;
@@ -205,8 +264,47 @@ static void SRAStartRequest(NSDate *slot) {
     notify_set_state(SRADiagnosticToken, 0);
     SRAWrite(@"lastAttempt", @(NSDate.date.timeIntervalSince1970));
     if (slot) SRAWrite(@"lastSlot", @(slot.timeIntervalSince1970));
+    BOOL silent = [SRARead(@"silentMode", @NO) boolValue];
+    notify_set_state(SRAModeToken, silent ? request : 0);
     notify_set_state(SRARequestToken, request);
     notify_set_state(SRAStatusToken, SRAStatusRequested);
+    if (silent) {
+        Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+        SEL shared = NSSelectorFromString(@"defaultWorkspace");
+        SEL find = NSSelectorFromString(@"applicationsAvailableForHandlingURLScheme:");
+        id workspace = [workspaceClass respondsToSelector:shared] ? ((id (*)(id, SEL))objc_msgSend)(workspaceClass, shared) : nil;
+        NSArray *apps = [workspace respondsToSelector:find] ? ((id (*)(id, SEL, id))objc_msgSend)(workspace, find, @"sidestore") : nil;
+        id proxy = apps.count == 1 ? apps.firstObject : nil;
+        SEL bundleURLSelector = NSSelectorFromString(@"bundleURL");
+        SEL identifierSelector = NSSelectorFromString(@"applicationIdentifier");
+        NSURL *bundleURL = [proxy respondsToSelector:bundleURLSelector] ? ((id (*)(id, SEL))objc_msgSend)(proxy, bundleURLSelector) : nil;
+        NSBundle *bundle = bundleURL ? [NSBundle bundleWithURL:bundleURL] : nil;
+        NSString *identifier = [proxy respondsToSelector:identifierSelector] ? ((id (*)(id, SEL))objc_msgSend)(proxy, identifierSelector) : nil;
+        SEL launch = NSSelectorFromString(@"launchApplicationWithIdentifier:suspended:");
+        UIApplication *application = UIApplication.sharedApplication;
+        NSMethodSignature *signature = [application methodSignatureForSelector:launch];
+        BOOL compatible = signature.numberOfArguments == 4 && signature.methodReturnLength == sizeof(BOOL);
+        if (![[bundle objectForInfoDictionaryKey:@"CFBundleExecutable"] isEqualToString:@"SideStore"] ||
+            !identifier.length || ![application respondsToSelector:launch] || !compatible) {
+            SRAWrite(@"lastStatus", @(SRAStatusOpenFailed));
+            return;
+        }
+        BOOL launched = ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(application, launch, identifier, YES);
+        os_log(SRALog(), "Silent background launch accepted=%d build=%{public}s", launched, APELIN_BUILD_ID);
+        if (!launched) {
+            SRAWrite(@"lastStatus", @(SRAStatusOpenFailed));
+            return;
+        }
+        notify_post(SRA_REQUEST);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ notify_post(SRA_REQUEST); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            uint64_t current = 0; notify_get_state(SRARequestToken, &current);
+            NSInteger status = [SRARead(@"lastStatus", @0) integerValue];
+            if (current == request && (status == SRAStatusRequested || status == SRAStatusRunning))
+                SRAWrite(@"lastStatus", @(SRAStatusUnconfirmed));
+        });
+        return;
+    }
     // LaunchServices chooses the app currently registered for this scheme.
     SEL open = NSSelectorFromString(@"openURL:options:completionHandler:");
     NSURL *url = [NSURL URLWithString:@"sidestore://sra-refresh"];
@@ -253,6 +351,7 @@ __attribute__((constructor)) static void SRAInitialize(void) {
         notify_register_check(SRA_REQUEST, &SRARequestToken);
         notify_register_check(SRA_DIAGNOSTIC, &SRADiagnosticToken);
         notify_register_check(SRA_PHASE, &SRAPhaseToken);
+        notify_register_check(SRA_MODE, &SRAModeToken);
         if (springboard) {
             if (!SRANativeTransportTrial) SRAStartRelayServer();
             static int phaseListener;
