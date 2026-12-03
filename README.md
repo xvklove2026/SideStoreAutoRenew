@@ -1,5 +1,12 @@
 # SideStore 自动续签（开发中）
 
+## 当前候选：0.3.12~wifi1（2026-12-03）
+
+回归 Wi-Fi 免 VPN 本机中继：SideStore 启动时存在有效 en0 IPv4 才初始化中继客户端；有 Wi-Fi 地址时，仅在进程内将 useLocalVPN 读取为 false，并将 RemoteServerIp 读取为当前 Wi-Fi 地址，不持久化修改原设置。移除原生 LocalDevVPN 的 IP_BOUND_IF 连接试验，保留应用内刷新和定时调度。无 Wi-Fi 时不提供已验证的续签通道；从无 Wi-Fi 状态启动后需连接 Wi-Fi 并重开 SideStore。
+
+本候选构建脚本 sh -n 已通过；本机构建因 SDKROOT 缺失停在 Objective-C 编译前，且工具链目录没有兼容本机 CPU 的可用项。尚未云构建、安装或验证本候选。待验证：VPN 关闭时冷启动，Health Check/Minimuxer 就绪，手动续签后的签名有效期，以及定时触发。下文旧版本记录不代表当前候选的验证状态。
+
+
 ## 已写入的功能源码
 
 - 系统设置入口、自动续签开关。

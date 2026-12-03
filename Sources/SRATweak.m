@@ -238,7 +238,6 @@ __attribute__((constructor)) static void SRAInitialize(void) {
         // Keep real network classification, but use the ordinary in-app refresh
         // path instead of CellularRefreshManager's external data-toggle shortcuts.
         SRAInstallNoShortcutClient();
-        SRAInstallNativeVPNConnectHook();
         SRAInstallDirectConnection();
         os_log(SRALog(), "Wi-Fi relay/in-app no-shortcut policy initialized build=%{public}s", APELIN_BUILD_ID);
     }

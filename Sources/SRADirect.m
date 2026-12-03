@@ -46,6 +46,7 @@ BOOL SRAWiFiDirectActive(void) {
 extern void MSHookMessageEx(Class cls, SEL selector, IMP replacement, IMP *original);
 static NSString *(*SRAOriginalString)(id, SEL, NSString *);
 static id (*SRAOriginalObject)(id, SEL, NSString *);
+static BOOL (*SRAOriginalBool)(id, SEL, NSString *);
 
 static BOOL SRAOwnDefaults(id receiver) {
     return receiver == NSUserDefaults.standardUserDefaults;
@@ -57,7 +58,12 @@ static NSString *SRAReadString(id receiver, SEL selector, NSString *key) {
     }
     return SRAOriginalString(receiver, selector, key);
 }
+static BOOL SRAReadBool(id receiver, SEL selector, NSString *key) {
+    if (SRAOwnDefaults(receiver) && [key isEqualToString:@"useLocalVPN"] && SRAWiFiDirectActive()) return NO;
+    return SRAOriginalBool(receiver, selector, key);
+}
 static id SRAReadObject(id receiver, SEL selector, NSString *key) {
+    if (SRAOwnDefaults(receiver) && [key isEqualToString:@"useLocalVPN"] && SRAWiFiDirectActive()) return @NO;
     if (SRAWiFiDirectEnabled && SRAOwnDefaults(receiver) && [key isEqualToString:@"RemoteServerIp"]) {
         NSString *host = SRAWiFiEndpointAddress();
         if (host.length) return host;
@@ -71,15 +77,16 @@ void SRAInstallDirectConnection(void) {
         SRADirectHost = [SRAWiFiEndpointAddress() copy];
         SRAWiFiDirectEnabled = SRADirectHost.length > 0;
         if (!SRAWiFiDirectEnabled) {
-            os_log(SRALog(), "No Wi-Fi IPv4 endpoint; preserving SideStore settings for native cellular refresh build=%{public}s",
+            os_log(SRALog(), "No Wi-Fi IPv4 endpoint; VPN-free relay inactive, reconnect Wi-Fi and relaunch SideStore build=%{public}s",
                    APELIN_BUILD_ID);
             return;
         }
         SRAInstallRelayClient(SRADirectHost);
-        // Preserve SideStore's Use Local VPN preference; only redirect its Remote Server endpoint.
+        // Override reads only while Wi-Fi is available; never persist connection settings.
         MSHookMessageEx(NSUserDefaults.class, @selector(stringForKey:), (IMP)SRAReadString, (IMP *)&SRAOriginalString);
         MSHookMessageEx(NSUserDefaults.class, @selector(objectForKey:), (IMP)SRAReadObject, (IMP *)&SRAOriginalObject);
-        os_log(SRALog(), "Wi-Fi relay available; honoring SideStore connection mode preference build=%{public}s",
+        MSHookMessageEx(NSUserDefaults.class, @selector(boolForKey:), (IMP)SRAReadBool, (IMP *)&SRAOriginalBool);
+        os_log(SRALog(), "Wi-Fi VPN-free relay mode initialized build=%{public}s",
                APELIN_BUILD_ID);
     });
 }

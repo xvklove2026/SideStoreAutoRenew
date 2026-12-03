@@ -2,7 +2,7 @@ name: Build SideStore Auto Renew
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/wifi-vpn-free]
     tags: ['v*']
   workflow_dispatch:
 
