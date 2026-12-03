@@ -1,5 +1,4 @@
 #import <UIKit/UIKit.h>
-#import <Intents/Intents.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import "SRACommon.h"
@@ -16,19 +15,10 @@ static void SRAPublishPhase(SRARefreshPhase phase, NSInteger code) {
     notify_post(SRA_PHASE);
     os_log(SRALog(), "Refresh phase=%u code=%ld build=%{public}s", (unsigned)phase, (long)code, APELIN_BUILD_ID);
 }
-// Xcode custom SiriKit response codes for RefreshAll (Legacy definition):
-// unspecified=0, ready=1, inProgress=2, success=3, failure=4.
-typedef NS_ENUM(NSInteger, SRAIntentCode) {
-    SRAIntentReady = 1, SRAIntentInProgress = 2,
-    SRAIntentSuccess = 3, SRAIntentFailure = 4,
-    SRAIntentUnrecognizedFive = 5
-};
 static BOOL SRABusy;
 static uint64_t SRAHandled;
 static NSDate *SRAStarted;
 static UIBackgroundTaskIdentifier SRABackground;
-static id SRAIntent;
-static id SRAHandler;
 static NSTimer *SRATimer;
 static uint64_t SRAActiveRequest;
 static NSTimeInterval SRAForegroundSince;
@@ -37,7 +27,47 @@ static NSTimeInterval SRAWaitStarted;
 static BOOL SRAWaitScheduled;
 static void SRAHandleRequest(void);
 
-// A foreground grace period prevents calling the intent during cold launch.
+// SideStore's Refresh All UI action lives on MyAppsViewController.
+static UIViewController *SRAFindViewController(UIViewController *root, NSString *className) {
+    if ([NSStringFromClass(root.class) isEqualToString:className]) return root;
+    UIViewController *presented = root.presentedViewController;
+    if (presented) {
+        UIViewController *found = SRAFindViewController(presented, className);
+        if (found) return found;
+    }
+    for (UIViewController *child in root.childViewControllers) {
+        UIViewController *found = SRAFindViewController(child, className);
+        if (found) return found;
+    }
+    return nil;
+}
+static UIViewController *SRAMyAppsController(UIApplication *application) {
+    for (UIScene *scene in application.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class] || scene.activationState != UISceneActivationStateForegroundActive) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.hidden || window.alpha <= 0) continue;
+            UIViewController *root = window.rootViewController;
+            if (!root) continue;
+            UIViewController *found = SRAFindViewController(root, @"MyAppsViewController");
+            if (found) return found;
+        }
+    }
+    return nil;
+}
+static void SRASelectMyApps(UIViewController *controller) {
+    UITabBarController *tabs = controller.tabBarController;
+    if (!tabs) return;
+    UIViewController *destination = controller;
+    while (destination.parentViewController && destination.parentViewController != tabs)
+        destination = destination.parentViewController;
+    if (![tabs.viewControllers containsObject:destination]) return;
+    if (tabs.selectedViewController != destination) tabs.selectedViewController = destination;
+    UINavigationController *navigation = controller.navigationController;
+    if ([navigation.viewControllers containsObject:controller])
+        [navigation popToViewController:controller animated:NO];
+}
+
+// A foreground grace period prevents calling the UI action during cold launch.
 // This is a timing guard, not proof that Minimuxer or its tunnel is ready.
 static void SRARetryAfterLaunch(void) {
     if (SRAWaitScheduled) return;
@@ -61,7 +91,6 @@ static void SRAReport(SRAStatus status) {
 static void SRAFinish(SRAStatus status) {
     SRAReport(status);
     SRABusy = NO;
-    SRAIntent = nil; SRAHandler = nil;
     if (SRABackground != UIBackgroundTaskInvalid) {
         [UIApplication.sharedApplication endBackgroundTask:SRABackground];
         SRABackground = UIBackgroundTaskInvalid;
@@ -96,78 +125,54 @@ static void SRAHandleRequest(void) {
         SRAReport(SRAStatusUnconfirmed);
         return;
     }
+    SRAPublishPhase(SRARefreshPhaseReceived, -1);
+    UIViewController *myAppsController = SRAMyAppsController(application);
+    SEL refreshAll = NSSelectorFromString(@"refreshAllApps:");
+    if (!myAppsController || ![myAppsController respondsToSelector:refreshAll]) {
+        if (uptime - SRAWaitStarted < 60.0) {
+            SRARetryAfterLaunch();
+            return;
+        }
+        SRAHandled = request;
+        [NSUserDefaults.standardUserDefaults setObject:@(request) forKey:@"SRAAutoRenew.lastRequest"];
+        SRAPublishPhase(SRARefreshPhaseUnsupported, -1);
+        SRAReport(SRAStatusUnsupported);
+        return;
+    }
+
+    SRASelectMyApps(myAppsController);
+    [myAppsController loadViewIfNeeded];
+    BOOL visible = myAppsController.viewIfLoaded.window != nil &&
+        (!myAppsController.navigationController || myAppsController.navigationController.topViewController == myAppsController);
+    for (UIViewController *ancestor = myAppsController; ancestor; ancestor = ancestor.parentViewController) {
+        if (ancestor.presentedViewController || ancestor.isBeingPresented || ancestor.isBeingDismissed || ancestor.transitionCoordinator)
+            visible = NO;
+    }
+    if (!visible) {
+        if (uptime - SRAWaitStarted < 60.0) { SRARetryAfterLaunch(); return; }
+        SRAHandled = request;
+        [NSUserDefaults.standardUserDefaults setObject:@(request) forKey:@"SRAAutoRenew.lastRequest"];
+        SRAPublishPhase(SRARefreshPhaseLaunchTimedOut, -1);
+        SRAReport(SRAStatusUnconfirmed);
+        return;
+    }
     SRAHandled = request;
     [NSUserDefaults.standardUserDefaults setObject:@(request) forKey:@"SRAAutoRenew.lastRequest"];
     SRAActiveRequest = request;
-    SRAPublishPhase(SRARefreshPhaseReceived, -1);
-    Class intentClass = NSClassFromString(@"RefreshAllIntent");
-    if (!intentClass) intentClass = NSClassFromString(@"SideStore.RefreshAllIntent");
-    if (!intentClass) { SRAPublishPhase(SRARefreshPhaseUnsupported, -1); SRAReport(SRAStatusUnsupported); return; }
-    id intent = [[intentClass alloc] init];
-    id<UIApplicationDelegate> delegate = UIApplication.sharedApplication.delegate;
-    if (![delegate respondsToSelector:@selector(application:handlerForIntent:)]) {
-        SRAPublishPhase(SRARefreshPhaseUnsupported, -1); SRAReport(SRAStatusUnsupported); return;
-    }
-    id handler = [delegate application:UIApplication.sharedApplication handlerForIntent:intent];
-    SEL confirm = NSSelectorFromString(@"confirmRefreshAll:completion:");
-    SEL handle = NSSelectorFromString(@"handleRefreshAll:completion:");
-    if (![handler respondsToSelector:confirm] || ![handler respondsToSelector:handle]) {
-        SRAPublishPhase(SRARefreshPhaseUnsupported, -1); SRAReport(SRAStatusUnsupported); return;
-    }
-    SRABusy = YES; SRAIntent = intent; SRAHandler = handler;
+    SRABusy = YES;
     SRAReport(SRAStatusRunning);
-    SRABackground = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"SRARefreshAll" expirationHandler:^{
-        if (SRABusy && SRAActiveRequest == request) {
-            SRAFinish(SRAStatusUnconfirmed);
-        }
+    SRABackground = [application beginBackgroundTaskWithName:@"SRARefreshAllUI" expirationHandler:^{
+        if (SRABusy && SRAActiveRequest == request) SRAFinish(SRAStatusUnconfirmed);
     }];
-    // Retain the actual operation inputs independently of the global timeout state.
-    void (^handled)(id) = ^(id response) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (!SRABusy || SRAActiveRequest != request) return;
-            SEL codeSelector = NSSelectorFromString(@"code");
-            if (![response respondsToSelector:codeSelector]) { SRAFinish(SRAStatusUnconfirmed); return; }
-            NSInteger code = ((NSInteger (*)(id, SEL))objc_msgSend)(response, codeSelector);
-            SRAPublishPhase(SRARefreshPhaseHandled, code);
-            // SideStore may report optimistic success before expiry is verified.
-            if (code == SRAIntentSuccess) SRAFinish(SRAStatusResponseSuccess);
-            else if (code == SRAIntentFailure) SRAFinish(SRAStatusFailure);
-            else if (code == SRAIntentUnrecognizedFive) {
-                SRAPublishPhase(SRARefreshPhaseUnrecognizedResponse, code);
-                SRAFinish(SRAStatusUnrecognizedResponse);
-            }
-            // ready/inProgress are nonterminal; retain until timeout or terminal response.
-        });
-    };
-    // Confirmation callbacks can arrive more than once; dispatch handle only once.
-    __block BOOL handleDispatched = NO;
-    // Native SideStore owns online preparation, cellular toggling and endpoint checks.
-    // A preflight TCP probe here would block that sequence before it starts.
-    SRAPublishPhase(SRARefreshPhaseConfirming, -1);
-    ((void (*)(id, SEL, id, id))objc_msgSend)(handler, confirm, intent, ^(id response) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (!SRABusy || SRAActiveRequest != request || handleDispatched) return;
-                SEL codeSelector = NSSelectorFromString(@"code");
-                if (![response respondsToSelector:codeSelector]) { SRAFinish(SRAStatusUnconfirmed); return; }
-                NSInteger code = ((NSInteger (*)(id, SEL))objc_msgSend)(response, codeSelector);
-                SRAPublishPhase(SRARefreshPhaseConfirmed, code);
-                if (code == SRAIntentUnrecognizedFive) {
-                    handleDispatched = YES;
-                    SRAPublishPhase(SRARefreshPhaseUnrecognizedResponse, code);
-                    SRAFinish(SRAStatusUnrecognizedResponse);
-                    return;
-                }
-                if (code == SRAIntentFailure) { handleDispatched = YES; SRAFinish(SRAStatusFailure); return; }
-                if (code != SRAIntentReady) return; // Wait for .ready before handle().
-                handleDispatched = YES;
-                SRAPublishPhase(SRARefreshPhaseHandling, code);
-                ((void (*)(id, SEL, id, id))objc_msgSend)(handler, handle, intent, handled);
-            });
-    });
+    SRAPublishPhase(SRARefreshPhaseHandling, -1);
+    UIBarButtonItem *sender = [[UIBarButtonItem alloc] initWithTitle:@"Refresh All" style:UIBarButtonItemStylePlain target:nil action:nil];
+    ((void (*)(id, SEL, id))objc_msgSend)(myAppsController, refreshAll, sender);
+    SRAPublishPhase(SRARefreshPhaseUIInvoked, -1);
+    os_log(SRALog(), "SideStore My Apps Refresh All action invoked build=%{public}s", APELIN_BUILD_ID);
+    // The UI action owns its refresh group and presents its own errors. This
+    // tweak has no completion callback for that operation, so never report success here.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if (SRABusy && SRAActiveRequest == request) {
-            SRAFinish(SRAStatusUnconfirmed);
-        }
+        if (SRABusy && SRAActiveRequest == request) SRAFinish(SRAStatusUnconfirmed);
     });
 }
 

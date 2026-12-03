@@ -1,6 +1,12 @@
 # SideStore 自动续签（开发中）
 
-## 当前候选：0.3.12~wifi1（2026-12-03）
+## 当前候选：0.3.13~refreshui1
+
+刷新请求改为在前台寻找 `MyAppsViewController`，切到“我的 App”并调用其 `refreshAllApps:` 动作，绕开旧 Intent 返回 code 5 后停止的路径。页面尚未就绪时最多等待 60 秒，保留请求去重和执行超时。新增“UI 动作已调用”阶段；该动作没有对插件暴露完成回调，因此不据此报告续签成功。入口依据为官方 develop 的 `@IBAction`，安装版兼容性由运行时 selector 检查及设备实测确认。本候选尚待云编译、安装、手动续签有效期与定时验证。
+
+下节及后文为历史记录。
+
+## Wi-Fi 回归：0.3.12~wifi1（2026-12-03）
 
 回归 Wi-Fi 免 VPN 本机中继：SideStore 启动时存在有效 en0 IPv4 才初始化中继客户端；有 Wi-Fi 地址时，仅在进程内将 useLocalVPN 读取为 false，并将 RemoteServerIp 读取为当前 Wi-Fi 地址，不持久化修改原设置。移除原生 LocalDevVPN 的 IP_BOUND_IF 连接试验，保留应用内刷新和定时调度。无 Wi-Fi 时不提供已验证的续签通道；从无 Wi-Fi 状态启动后需连接 Wi-Fi 并重开 SideStore。
 

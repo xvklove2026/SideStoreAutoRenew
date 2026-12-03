@@ -24,7 +24,8 @@ typedef NS_ENUM(uint32_t, SRARefreshPhase) {
     SRARefreshPhaseTimedOut,
     SRARefreshPhaseUnrecognizedResponse,
     SRARefreshPhaseLaunchWaiting,
-    SRARefreshPhaseLaunchTimedOut
+    SRARefreshPhaseLaunchTimedOut,
+    SRARefreshPhaseUIInvoked
 };
 static inline NSString *SRARefreshPhaseText(uint32_t phase) {
     switch (phase) {
@@ -33,11 +34,12 @@ static inline NSString *SRARefreshPhaseText(uint32_t phase) {
         case SRARefreshPhaseReceived: return @"SideStore 已收到请求";
         case SRARefreshPhaseConfirming: return @"已调用确认接口，等待回调";
         case SRARefreshPhaseConfirmed: return @"已收到确认回调";
-        case SRARefreshPhaseHandling: return @"已调用刷新接口，等待回调";
+        case SRARefreshPhaseUIInvoked: return @"已调用我的 App 页面 Refresh All，完成结果待核对有效期";
+        case SRARefreshPhaseHandling: return @"正在准备调用我的 App 页面 Refresh All";
         case SRARefreshPhaseHandled: return @"已收到刷新回调";
         case SRARefreshPhaseUnsupported: return @"刷新类或处理接口未就绪";
         case SRARefreshPhaseTimedOut: return @"SideStore 操作超时或后台执行结束";
-        case SRARefreshPhaseUnrecognizedResponse: return @"SideStore 已返回结果，code 5 的含义待核对；请查看应用中的错误提示";
+        case SRARefreshPhaseUnrecognizedResponse: return @"旧版 Intent 返回 code 5，含义未确认；该记录不代表应用显示错误";
         default: return @"等待 SideStore 接收请求";
     }
 }
@@ -121,7 +123,7 @@ static inline NSString *SRAStatusText(uint64_t status) {
         case SRAStatusResponseSuccess: return @"SideStore 返回成功；请到我的应用核对签名有效期";
         case SRAStatusFailure: return @"SideStore 返回失败，请检查其错误提示、登录和配对文件";
         case SRAStatusDirectUnavailable: return @"本机设备通道不可达，尚未开始续签";
-        case SRAStatusUnrecognizedResponse: return @"SideStore 返回未识别结果；请查看应用中的错误提示并核对签名有效期";
+        case SRAStatusUnrecognizedResponse: return @"旧版 Intent 返回未识别结果，尚未确认续签完成；请核对签名有效期";
         case SRAStatusUnconfirmed: return @"未确认续签完成，请到 SideStore 核对有效期";
         case SRAStatusUnsupported: return @"此版本的续签接口或插件注入未就绪";
         case SRAStatusLocked: return @"等待解锁后执行；过期超过 24 小时的任务跳过";

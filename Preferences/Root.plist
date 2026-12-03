@@ -16,5 +16,5 @@
 <dict><key>cell</key><string>PSButtonCell</string><key>label</key><string>立即续签一次</string><key>action</key><string>runNow</string></dict>
 <dict><key>cell</key><string>PSGroupCell</string><key>label</key><string>最近执行状态</string><key>id</key><string>status</string><key>footerText</key><string>尚无执行记录</string></dict>
 <dict><key>cell</key><string>PSGroupCell</string><key>label</key><string>SideStore 阶段诊断</string><key>id</key><string>phase</string><key>footerText</key><string>等待 SideStore 接收请求</string></dict>
-<dict><key>cell</key><string>PSGroupCell</string><key>footerText</key><string>点击右上角刷新查看最新状态。使用 SideStore 原生刷新流程与现有 VPN 配置。蜂窝网络仅在 SideStore 刷新策略判断中按 Wi‑Fi 处理，不修改蜂窝数据开关，也不调用快捷指令；实际 Minimuxer、配对和签名有效期仍需核对。</string></dict>
+<dict><key>cell</key><string>PSGroupCell</string><key>footerText</key><string>点击右上角刷新查看最新状态。连接 Wi‑Fi 后重新打开 SideStore；插件使用本机中继，并调用“我的 App”页面的 Refresh All。无需本地 VPN，仍需有效账号与配对文件。动作已调用不代表续签完成，请核对签名有效期。</string></dict>
 </array></dict></plist>
